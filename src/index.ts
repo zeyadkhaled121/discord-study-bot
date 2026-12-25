@@ -1,6 +1,6 @@
 import { Events } from 'discord.js';
 import { HEALTH_CONSTANTS } from './config/constants.js';
-import { loadEnv } from './config/env.js';
+import { loadDotEnvIfPresent, loadEnv } from './config/env.js';
 import {
   createDbClient,
   getConsecutiveDbFailures,
@@ -28,6 +28,7 @@ import { createTimerManager } from './services/timerManager.js';
 import { createVcTracker } from './services/vcTracker.js';
 
 async function main(): Promise<void> {
+  loadDotEnvIfPresent();
   const env = loadEnv();
   const logger = createLogger({
     level: env.LOG_LEVEL,

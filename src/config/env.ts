@@ -1,4 +1,17 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { z } from 'zod';
+
+export function loadDotEnvIfPresent(envPath = path.resolve(process.cwd(), '.env')): void {
+  if (!existsSync(envPath)) {
+    return;
+  }
+  const loader = (process as NodeJS.Process & { loadEnvFile?: (filePath?: string) => void })
+    .loadEnvFile;
+  if (typeof loader === 'function') {
+    loader(envPath);
+  }
+}
 
 function emptyToUndefined<T extends z.ZodTypeAny>(schema: T) {
   return z.preprocess(

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REST, Routes, type RESTPostAPIChatInputApplicationCommandsJSONBody } from 'discord.js';
-import { loadDeployEnv, type DeployEnvConfig } from '../config/env.js';
+import { loadDeployEnv, loadDotEnvIfPresent, type DeployEnvConfig } from '../config/env.js';
 import { BOT_INVITE_PERMISSIONS } from './client.js';
 import { commandBuilders } from './commands/index.js';
 
@@ -34,6 +34,7 @@ const isMain =
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMain) {
+  loadDotEnvIfPresent();
   const env = loadDeployEnv();
   const result = await deployCommands(env);
   console.log(
