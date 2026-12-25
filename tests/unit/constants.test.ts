@@ -115,4 +115,23 @@ describe('constants & pure helpers', () => {
     });
     expect(deployCfg.DISCORD_GUILD_ID).toBeUndefined();
   });
+
+  it('falls back to Wispbyte/Pterodactyl SERVER_PORT when PORT is unset', () => {
+    const withServerPort = loadEnv({
+      DISCORD_TOKEN: 'tok',
+      DISCORD_CLIENT_ID: 'cid',
+      TURSO_DATABASE_URL: ':memory:',
+      SERVER_PORT: '25614',
+    });
+    expect(withServerPort.PORT).toBe(25614);
+
+    const withBoth = loadEnv({
+      DISCORD_TOKEN: 'tok',
+      DISCORD_CLIENT_ID: 'cid',
+      TURSO_DATABASE_URL: ':memory:',
+      PORT: '8080',
+      SERVER_PORT: '25614',
+    });
+    expect(withBoth.PORT).toBe(8080);
+  });
 });

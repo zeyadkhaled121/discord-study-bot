@@ -40,7 +40,14 @@ export type EnvConfig = z.infer<typeof envSchema>;
 export type DeployEnvConfig = z.infer<typeof deployEnvSchema>;
 
 export function loadEnv(raw: NodeJS.ProcessEnv = process.env): EnvConfig {
-  return envSchema.parse(raw);
+  const normalizedPort =
+    typeof raw.PORT === 'string' && raw.PORT.trim() !== ''
+      ? raw.PORT
+      : raw.SERVER_PORT;
+  return envSchema.parse({
+    ...raw,
+    PORT: normalizedPort,
+  });
 }
 
 export function loadDeployEnv(
