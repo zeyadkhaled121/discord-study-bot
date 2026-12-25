@@ -1,0 +1,779 @@
+import type { Client, Transaction } from '@libsql/client';
+import {
+  computeLocalDate,
+  LIMITS,
+  TIMER_CONSTANTS,
+} from '../config/constants.js';
+import { withDbRetry } from '../db/client.js';
+import { getGuildSettings } from '../db/repositories/guildRepo.js';
+import {
+  advancePhaseAtomic,
+  getPomodoroById,
+  listRunningPomodoros,
+  transitionStatusAtomic,
+} from '../db/repositories/pomodoroRepo.js';
+import { recordCompletedSessionIdempotent } from '../db/repositories/sessionRepo.js';
+import type {
+  ActivePomodoroRow,
+  GuildSettingsRow,
+  NotificationMode,
+  PomodoroPhase,
+  SqlExecutor,
+} from '../db/repositories/types.js';
+import {
+  ensureUser,
+  getUser,
+  incrementUserStats,
+} from '../db/repositories/userRepo.js';
+import type { AppLogger } from '../logging/logger.js';
+import type { NotificationService } from './notificationService.js';
+
+export interface TimerClock {
+  now: () => number;
+  setTimeout: typeof setTimeout;
+  clearTimeout: typeof clearTimeout;
+}
+
+export interface ActiveTimer {
+  pomodoroId: number;
+  endsAtMs: number;
+}
+
+export interface RecoveryReport {
+  rehydratedFuture: number;
+  tier1Recovered: number;
+  tier2Recovered: number;
+  tier3ExpiredStale: number;
+}
+
+export interface StopPomodoroResult {
+  stopped: boolean;
+  pomodoro?: ActivePomodoroRow;
+  creditedMinutes: number;
+}
+
+export interface TimerManagerDeps {
+  client: Client;
+  notifications: NotificationService;
+  logger?: AppLogger;
+  clock?: TimerClock;
+  onGroupPomodoroUpdated?: (pomodoro: ActivePomodoroRow) => Promise<void> | void;
+}
+
+const DEFAULT_CLOCK: TimerClock = {
+  now: () => Date.now(),
+  setTimeout: globalThis.setTimeout.bind(globalThis),
+  clearTimeout: globalThis.clearTimeout.bind(globalThis),
+};
+
+export class TimerManager {
+  private readonly client: Client;
+  private readonly notifications: NotificationService;
+  private readonly logger?: AppLogger;
+  private readonly clock: TimerClock;
+  private readonly onGroupPomodoroUpdated?: (
+    pomodoro: ActivePomodoroRow,
+  ) => Promise<void> | void;
+
+  private readonly timers = new Map<number, ActiveTimer>();
+  private readonly inFlightIds = new Set<number>();
+  private nextWakeHandle: ReturnType<typeof setTimeout> | null = null;
+  private wakePromise: Promise<void> | null = null;
+  private stopped = false;
+
+  constructor(deps: TimerManagerDeps) {
+    this.client = deps.client;
+    this.notifications = deps.notifications;
+    this.logger = deps.logger;
+    this.clock = deps.clock ?? DEFAULT_CLOCK;
+    this.onGroupPomodoroUpdated = deps.onGroupPomodoroUpdated;
+  }
+
+  private async runWriteTransaction<T>(
+    fn: (tx: Transaction) => Promise<T>,
+  ): Promise<T> {
+    return withDbRetry(async () => {
+      const tx = await this.client.transaction('write');
+      let committed = false;
+      try {
+        const result = await fn(tx);
+        await tx.commit();
+        committed = true;
+        return result;
+      } finally {
+        if (!committed) {
+          await tx.rollback().catch(() => {});
+          if (!tx.closed) {
+            tx.close();
+          }
+        }
+      }
+    }, this.logger);
+  }
+
+  getActiveCount(): number {
+    return this.timers.size;
+  }
+
+  registerTimer(pomodoro: ActivePomodoroRow): void {
+    if (pomodoro.status !== 'running' || this.stopped) {
+      return;
+    }
+    const endsAtMs = Date.parse(pomodoro.ends_at);
+    if (!Number.isFinite(endsAtMs)) {
+      return;
+    }
+    this.timers.set(pomodoro.pomodoro_id, {
+      pomodoroId: pomodoro.pomodoro_id,
+      endsAtMs,
+    });
+    this.scheduleNextWake();
+  }
+
+  unregisterTimer(pomodoroId: number): void {
+    const existed = this.timers.delete(pomodoroId);
+    if (existed) {
+      this.scheduleNextWake();
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.nextWakeHandle !== null) {
+      this.clock.clearTimeout(this.nextWakeHandle);
+      this.nextWakeHandle = null;
+    }
+    this.timers.clear();
+  }
+
+  private scheduleNextWake(): void {
+    if (this.nextWakeHandle !== null) {
+      this.clock.clearTimeout(this.nextWakeHandle);
+      this.nextWakeHandle = null;
+    }
+    if (this.stopped || this.timers.size === 0) {
+      return;
+    }
+
+    let minEndsAtMs = Infinity;
+    for (const entry of this.timers.values()) {
+      if (entry.endsAtMs < minEndsAtMs) {
+        minEndsAtMs = entry.endsAtMs;
+      }
+    }
+
+    if (!Number.isFinite(minEndsAtMs)) {
+      return;
+    }
+
+    const nowMs = this.clock.now();
+    const delay = Math.max(
+      0,
+      Math.min(minEndsAtMs - nowMs, TIMER_CONSTANTS.MAX_TIMEOUT_MS),
+    );
+
+    this.nextWakeHandle = this.clock.setTimeout(() => {
+      this.nextWakeHandle = null;
+      this.wakePromise = this.onWake().catch((err) => {
+        this.logger?.error(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Unhandled error in TimerManager.onWake',
+        );
+      });
+    }, delay);
+  }
+
+  async waitForPendingWake(): Promise<void> {
+    if (this.wakePromise) {
+      await this.wakePromise;
+    }
+  }
+
+  private async creditParticipantsIdempotent(
+    tx: SqlExecutor,
+    pomodoro: ActivePomodoroRow,
+    creditedMinutes: number,
+    endedAtIso: string,
+    localDateRefMs: number,
+  ): Promise<void> {
+    if (creditedMinutes < LIMITS.MIN_VALID_SESSION_MIN) {
+      return;
+    }
+
+    const participantIds =
+      pomodoro.participants.length > 0
+        ? pomodoro.participants
+        : [pomodoro.host_user_id];
+    const isCoworking =
+      participantIds.length >= 2 &&
+      creditedMinutes >= LIMITS.COWORKING_MIN_BLOCK_MIN;
+
+    for (const uid of participantIds) {
+      await ensureUser(tx, uid);
+      const user = await getUser(tx, uid);
+      const tz = user?.timezone ?? 'UTC';
+      const localDate = computeLocalDate(localDateRefMs, tz);
+      const idempotencyKey = `pomo:${pomodoro.pomodoro_id}:c${pomodoro.cycle_number}:${uid}`;
+
+      const { inserted } = await recordCompletedSessionIdempotent(tx, {
+        userId: uid,
+        guildId: pomodoro.guild_id,
+        sourceType: 'pomodoro',
+        pomodoroId: pomodoro.pomodoro_id,
+        channelId: pomodoro.channel_id,
+        isCoworking,
+        startedAt: pomodoro.started_at,
+        endedAt: endedAtIso,
+        localDate,
+        durationMinutes: creditedMinutes,
+        idempotencyKey,
+      });
+
+      if (inserted) {
+        await incrementUserStats(tx, uid, creditedMinutes, 1);
+      }
+    }
+  }
+
+  private async notifyParticipants(
+    pomodoro: ActivePomodoroRow,
+    contentForUser: (uid: string) => string,
+    guildSettings?: GuildSettingsRow,
+  ): Promise<void> {
+    const resolvedSettings =
+      guildSettings ??
+      (await withDbRetry(
+        () => getGuildSettings(this.client, pomodoro.guild_id),
+        this.logger,
+      ));
+    const fallbackChannelId =
+      resolvedSettings.pomodoro_channel_id ?? pomodoro.channel_id;
+
+    const participantIds =
+      pomodoro.participants.length > 0
+        ? pomodoro.participants
+        : [pomodoro.host_user_id];
+
+    if (pomodoro.mode === 'group') {
+      const mentions = participantIds.map((id) => `<@${id}>`).join(' ');
+      const message = `${mentions} ${contentForUser(pomodoro.host_user_id)}`.trim();
+      await this.notifications.sendChannelMessage(
+        fallbackChannelId,
+        { content: message },
+        participantIds,
+      );
+      return;
+    }
+
+    for (const uid of participantIds) {
+      const user = await withDbRetry(
+        () => getUser(this.client, uid),
+        this.logger,
+      );
+      const mode: NotificationMode = user?.notification_mode ?? 'dm';
+      await this.notifications.notifyUserWithFallback({
+        userId: uid,
+        mode,
+        fallbackChannelId,
+        content: contentForUser(uid),
+      });
+    }
+  }
+
+  private async emitGroupUpdated(pomodoro: ActivePomodoroRow): Promise<void> {
+    if (pomodoro.mode !== 'group' || !this.onGroupPomodoroUpdated) {
+      return;
+    }
+    try {
+      await this.onGroupPomodoroUpdated(pomodoro);
+    } catch (err) {
+      this.logger?.warn(
+        {
+          pomodoroId: pomodoro.pomodoro_id,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'onGroupPomodoroUpdated callback failed',
+      );
+    }
+  }
+
+  async rehydrateOnBoot(): Promise<RecoveryReport> {
+    const report: RecoveryReport = {
+      rehydratedFuture: 0,
+      tier1Recovered: 0,
+      tier2Recovered: 0,
+      tier3ExpiredStale: 0,
+    };
+
+    const running = await withDbRetry(
+      () => listRunningPomodoros(this.client),
+      this.logger,
+    );
+    const nowMs = this.clock.now();
+    const guildSettingsCache = new Map<string, GuildSettingsRow>();
+
+    const resolveFallbackChannel = async (
+      pomodoro: ActivePomodoroRow,
+    ): Promise<string> => {
+      let settings = guildSettingsCache.get(pomodoro.guild_id);
+      if (!settings) {
+        settings = await withDbRetry(
+          () => getGuildSettings(this.client, pomodoro.guild_id),
+          this.logger,
+        );
+        guildSettingsCache.set(pomodoro.guild_id, settings);
+      }
+      return settings.pomodoro_channel_id ?? pomodoro.channel_id;
+    };
+
+    for (const row of running) {
+      const endsAtMs = Date.parse(row.ends_at);
+      if (endsAtMs > nowMs) {
+        this.timers.set(row.pomodoro_id, {
+          pomodoroId: row.pomodoro_id,
+          endsAtMs,
+        });
+        report.rehydratedFuture += 1;
+        continue;
+      }
+
+      const overdueMs = nowMs - endsAtMs;
+
+      if (overdueMs <= TIMER_CONSTANTS.TIER1_OVERDUE_MS) {
+        // Tier 1: <= 15m overdue
+        const updated = await this.runWriteTransaction(async (tx) => {
+          const transitioned = await transitionStatusAtomic(
+            tx,
+            row.pomodoro_id,
+            ['running'],
+            'completed',
+          );
+          if (
+            transitioned &&
+            transitioned.phase === 'work' &&
+            transitioned.work_minutes >= LIMITS.MIN_VALID_SESSION_MIN
+          ) {
+            const startedMs = Date.parse(transitioned.started_at);
+            const refMs = Number.isFinite(startedMs) ? startedMs : nowMs;
+            await this.creditParticipantsIdempotent(
+              tx,
+              transitioned,
+              transitioned.work_minutes,
+              transitioned.ends_at,
+              refMs,
+            );
+          }
+          return transitioned;
+        });
+
+        if (updated) {
+          report.tier1Recovered += 1;
+          this.logger?.info(
+            {
+              event: 'recovery',
+              tier: 1,
+              pomodoroId: updated.pomodoro_id,
+              phase: updated.phase,
+            },
+            'Recovered Tier 1 overdue pomodoro',
+          );
+          const targetChannelId = await resolveFallbackChannel(updated);
+          const msg =
+            updated.phase === 'work'
+              ? '⚠️ Brief restart recovered — Focus block complete! Ready for your break?'
+              : '⚠️ Brief restart recovered — Break complete!';
+          await this.notifications.sendChannelMessage(
+            targetChannelId,
+            {
+              content: `${updated.participants.map((id) => `<@${id}>`).join(' ')} ${msg}`.trim(),
+            },
+            updated.participants,
+          );
+          await this.emitGroupUpdated(updated);
+        }
+      } else if (overdueMs <= TIMER_CONSTANTS.TIER2_OVERDUE_MS) {
+        // Tier 2: 15m < overdue <= 2h
+        const updated = await this.runWriteTransaction(async (tx) => {
+          const transitioned = await transitionStatusAtomic(
+            tx,
+            row.pomodoro_id,
+            ['running'],
+            'completed',
+          );
+          if (
+            transitioned &&
+            transitioned.phase === 'work' &&
+            transitioned.work_minutes >= LIMITS.MIN_VALID_SESSION_MIN
+          ) {
+            const startedMs = Date.parse(transitioned.started_at);
+            const refMs = Number.isFinite(startedMs) ? startedMs : nowMs;
+            await this.creditParticipantsIdempotent(
+              tx,
+              transitioned,
+              transitioned.work_minutes,
+              transitioned.ends_at,
+              refMs,
+            );
+          }
+          return transitioned;
+        });
+
+        if (updated) {
+          report.tier2Recovered += 1;
+          this.logger?.info(
+            {
+              event: 'recovery',
+              tier: 2,
+              pomodoroId: updated.pomodoro_id,
+              phase: updated.phase,
+            },
+            'Recovered Tier 2 overdue pomodoro',
+          );
+          const targetChannelId = await resolveFallbackChannel(updated);
+          const msg =
+            updated.phase === 'work'
+              ? `⚠️ Bot restarted during downtime — your **${updated.work_minutes}m** focus block was credited and closed.`
+              : '⚠️ Bot restarted during downtime — your break ended with no auto-advance.';
+          await this.notifications.sendChannelMessage(
+            targetChannelId,
+            {
+              content: `${updated.participants.map((id) => `<@${id}>`).join(' ')} ${msg}`.trim(),
+            },
+            updated.participants,
+          );
+          await this.emitGroupUpdated(updated);
+        }
+      } else {
+        // Tier 3: > 2h overdue
+        const updated = await this.runWriteTransaction(async (tx) => {
+          return transitionStatusAtomic(
+            tx,
+            row.pomodoro_id,
+            ['running'],
+            'expired_stale',
+          );
+        });
+
+        if (updated) {
+          report.tier3ExpiredStale += 1;
+          this.logger?.warn(
+            {
+              event: 'recovery',
+              tier: 3,
+              pomodoroId: updated.pomodoro_id,
+              overdueMs,
+            },
+            'Expired stale overdue pomodoro (>2h)',
+          );
+          const targetChannelId = await resolveFallbackChannel(updated);
+          await this.notifications.sendChannelMessage(
+            targetChannelId,
+            {
+              content: `${updated.participants.map((id) => `<@${id}>`).join(' ')} ⏱️ Your previous Pomodoro session expired after prolonged downtime and was reset without penalty.`.trim(),
+            },
+            updated.participants,
+          );
+          await this.emitGroupUpdated(updated);
+        }
+      }
+    }
+
+    this.scheduleNextWake();
+    return report;
+  }
+
+  async onWake(): Promise<void> {
+    if (this.stopped) {
+      return;
+    }
+
+    const nowMs = this.clock.now();
+    const dueIds: number[] = [];
+
+    for (const [pomodoroId, entry] of this.timers.entries()) {
+      if (
+        entry.endsAtMs <= nowMs + TIMER_CONSTANTS.WAKE_TOLERANCE_MS &&
+        !this.inFlightIds.has(pomodoroId)
+      ) {
+        dueIds.push(pomodoroId);
+      }
+    }
+
+    for (const pomodoroId of dueIds) {
+      this.inFlightIds.add(pomodoroId);
+      this.timers.delete(pomodoroId);
+      try {
+        await this.processDueTimer(pomodoroId, nowMs);
+      } catch (err) {
+        this.logger?.error(
+          {
+            pomodoroId,
+            err: err instanceof Error ? err.message : String(err),
+          },
+          'Error processing due pomodoro timer',
+        );
+      } finally {
+        this.inFlightIds.delete(pomodoroId);
+      }
+    }
+
+    this.scheduleNextWake();
+  }
+
+  private async processDueTimer(
+    pomodoroId: number,
+    nowMs: number,
+  ): Promise<void> {
+    const current = await withDbRetry(
+      () => getPomodoroById(this.client, pomodoroId),
+      this.logger,
+    );
+    if (!current || current.status !== 'running') {
+      return;
+    }
+
+    const guildSettings = await withDbRetry(
+      () => getGuildSettings(this.client, current.guild_id),
+      this.logger,
+    );
+    const cyclesBeforeLongBreak =
+      guildSettings.cycles_before_long_break ?? LIMITS.CYCLES_BEFORE_LONG_BREAK;
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (current.phase === 'work') {
+      const shouldTakeBreak =
+        current.cycle_number < current.total_cycles ||
+        (current.total_cycles >= 2 &&
+          current.total_cycles >= cyclesBeforeLongBreak &&
+          current.cycle_number % cyclesBeforeLongBreak === 0);
+
+      if (shouldTakeBreak) {
+        const isLongBreak =
+          current.cycle_number % cyclesBeforeLongBreak === 0;
+        const nextPhase: PomodoroPhase = isLongBreak
+          ? 'long_break'
+          : 'short_break';
+        const breakMinutes = isLongBreak
+          ? current.long_break_minutes
+          : current.short_break_minutes;
+        const breakEndsAtIso = new Date(
+          nowMs + breakMinutes * 60_000,
+        ).toISOString();
+
+        const updated = await this.runWriteTransaction(async (tx) => {
+          const advanced = await advancePhaseAtomic(
+            tx,
+            current.pomodoro_id,
+            current.cycle_number,
+            'work',
+            nextPhase,
+            current.cycle_number,
+            nowIso,
+            breakEndsAtIso,
+          );
+          if (!advanced) {
+            return null;
+          }
+          await this.creditParticipantsIdempotent(
+            tx,
+            current,
+            current.work_minutes,
+            nowIso,
+            nowMs,
+          );
+          return advanced;
+        });
+        if (!updated) {
+          return;
+        }
+
+        const endsAtMs = Date.parse(updated.ends_at);
+        if (Number.isFinite(endsAtMs)) {
+          this.timers.set(updated.pomodoro_id, {
+            pomodoroId: updated.pomodoro_id,
+            endsAtMs,
+          });
+        }
+        await this.emitGroupUpdated(updated);
+        const breakLabel = isLongBreak ? 'Long Break' : 'Short Break';
+        const endsUnix = Math.floor(Date.parse(updated.ends_at) / 1000);
+        await this.notifyParticipants(
+          updated,
+          () =>
+            `🍅 Focus cycle **${updated.cycle_number}/${updated.total_cycles}** complete (**${updated.work_minutes}m** logged)! Starting **${breakLabel}** (${breakMinutes}m, ends <t:${endsUnix}:R>).`,
+          guildSettings,
+        );
+      } else {
+        const updated = await this.runWriteTransaction(async (tx) => {
+          const completed = await transitionStatusAtomic(
+            tx,
+            current.pomodoro_id,
+            ['running'],
+            'completed',
+          );
+          if (!completed) {
+            return null;
+          }
+          await this.creditParticipantsIdempotent(
+            tx,
+            current,
+            current.work_minutes,
+            nowIso,
+            nowMs,
+          );
+          return completed;
+        });
+        if (!updated) {
+          return;
+        }
+
+        await this.emitGroupUpdated(updated);
+        await this.notifyParticipants(
+          updated,
+          () =>
+            `🎉 Pomodoro complete! All **${updated.total_cycles}** focus cycles finished (**${updated.work_minutes}m** logged for cycle ${updated.cycle_number}).`,
+          guildSettings,
+        );
+      }
+      return;
+    }
+
+    // Current phase is short_break or long_break
+    if (current.cycle_number < current.total_cycles) {
+      const nextCycle = current.cycle_number + 1;
+      const nextWorkEndsAtIso = new Date(
+        nowMs + current.work_minutes * 60_000,
+      ).toISOString();
+
+      const updated = await this.runWriteTransaction(async (tx) => {
+        return advancePhaseAtomic(
+          tx,
+          current.pomodoro_id,
+          current.cycle_number,
+          current.phase,
+          'work',
+          nextCycle,
+          nowIso,
+          nextWorkEndsAtIso,
+        );
+      });
+      if (!updated) {
+        return;
+      }
+
+      const endsAtMs = Date.parse(updated.ends_at);
+      if (Number.isFinite(endsAtMs)) {
+        this.timers.set(updated.pomodoro_id, {
+          pomodoroId: updated.pomodoro_id,
+          endsAtMs,
+        });
+      }
+      await this.emitGroupUpdated(updated);
+      const endsUnix = Math.floor(Date.parse(updated.ends_at) / 1000);
+      await this.notifyParticipants(
+        updated,
+        () =>
+          `🔔 Break is over! Starting Focus cycle **${updated.cycle_number}/${updated.total_cycles}** (${updated.work_minutes}m, ends <t:${endsUnix}:R>).`,
+        guildSettings,
+      );
+    } else {
+      const updated = await this.runWriteTransaction(async (tx) => {
+        return transitionStatusAtomic(
+          tx,
+          current.pomodoro_id,
+          ['running'],
+          'completed',
+        );
+      });
+      if (!updated) {
+        return;
+      }
+
+      await this.emitGroupUpdated(updated);
+      await this.notifyParticipants(
+        updated,
+        () =>
+          `🎉 All **${updated.total_cycles}** Pomodoro cycles and final break complete! Great work!`,
+        guildSettings,
+      );
+    }
+  }
+
+  async stopPomodoro(
+    pomodoroId: number,
+    nowMs: number = this.clock.now(),
+  ): Promise<StopPomodoroResult> {
+    const result = await this.runWriteTransaction<StopPomodoroResult>(
+      async (tx) => {
+        const before = await getPomodoroById(tx, pomodoroId);
+        if (
+          !before ||
+          (before.status !== 'running' && before.status !== 'paused')
+        ) {
+          return { stopped: false, creditedMinutes: 0 };
+        }
+
+        const stoppedRow = await transitionStatusAtomic(
+          tx,
+          pomodoroId,
+          ['running', 'paused'],
+          'cancelled',
+          before.version,
+        );
+        if (!stoppedRow) {
+          return { stopped: false, creditedMinutes: 0 };
+        }
+
+        let creditedMinutes = 0;
+        if (before.phase === 'work') {
+          const remainingSec =
+            before.status === 'paused'
+              ? (before.remaining_seconds ?? 0)
+              : Math.max(
+                  0,
+                  Math.ceil((Date.parse(before.ends_at) - nowMs) / 1000),
+                );
+
+          const elapsedMin = Math.max(
+            0,
+            Math.floor((before.work_minutes * 60 - remainingSec) / 60),
+          );
+          creditedMinutes =
+            elapsedMin >= LIMITS.MIN_VALID_SESSION_MIN
+              ? Math.min(elapsedMin, before.work_minutes)
+              : 0;
+
+          if (creditedMinutes >= LIMITS.MIN_VALID_SESSION_MIN) {
+            const nowIso = new Date(nowMs).toISOString();
+            await this.creditParticipantsIdempotent(
+              tx,
+              before,
+              creditedMinutes,
+              nowIso,
+              nowMs,
+            );
+          }
+        }
+
+        return {
+          stopped: true,
+          pomodoro: stoppedRow,
+          creditedMinutes,
+        };
+      },
+    );
+
+    if (!result.stopped) {
+      return result;
+    }
+
+    this.unregisterTimer(pomodoroId);
+    this.notifications.cancel(pomodoroId);
+
+    return result;
+  }
+}
+
+export function createTimerManager(deps: TimerManagerDeps): TimerManager {
+  return new TimerManager(deps);
+}

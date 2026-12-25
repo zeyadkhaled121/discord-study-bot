@@ -1,0 +1,660 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Client } from '@libsql/client';
+import { TIMER_CONSTANTS } from '../../src/config/constants.js';
+import { createDbClient, initSchema } from '../../src/db/client.js';
+import {
+  ensureGuildSettings,
+  upsertGuildSettings,
+} from '../../src/db/repositories/guildRepo.js';
+import {
+  createPomodoro,
+  getPomodoroById,
+  joinGroupPomodoro,
+  pausePomodoro,
+} from '../../src/db/repositories/pomodoroRepo.js';
+import { recordCompletedSessionIdempotent } from '../../src/db/repositories/sessionRepo.js';
+import { ensureUser, getUser } from '../../src/db/repositories/userRepo.js';
+import {
+  createNotificationService,
+  type DiscordRestAdapter,
+} from '../../src/services/notificationService.js';
+import {
+  createTimerManager,
+  type TimerClock,
+} from '../../src/services/timerManager.js';
+
+function createFakeClock(initialMs: number) {
+  let nowMs = initialMs;
+  let nextHandleId = 1;
+  const scheduled: Array<{ id: number; delay: number; fn: () => void }> = [];
+
+  const clock: TimerClock = {
+    now: () => nowMs,
+    setTimeout: ((fn: () => void, delay?: number) => {
+      const id = nextHandleId++;
+      scheduled.push({ id, delay: delay ?? 0, fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout,
+    clearTimeout: ((handle: ReturnType<typeof setTimeout>) => {
+      const id = handle as unknown as number;
+      const idx = scheduled.findIndex((s) => s.id === id);
+      if (idx !== -1) {
+        scheduled.splice(idx, 1);
+      }
+    }) as typeof clearTimeout,
+  };
+
+  return {
+    clock,
+    getNow: () => nowMs,
+    setNow: (ms: number) => {
+      nowMs = ms;
+    },
+    advanceBy: (ms: number) => {
+      nowMs += ms;
+    },
+    getScheduled: () => [...scheduled],
+    triggerNext: () => {
+      const next = scheduled.shift();
+      if (next) {
+        next.fn();
+      }
+    },
+  };
+}
+
+function createMockNotifications() {
+  const sendDm = vi.fn().mockResolvedValue(undefined);
+  const sendChannelMessage = vi.fn().mockResolvedValue(undefined);
+  const editChannelMessage = vi.fn().mockResolvedValue(undefined);
+  const adapter: DiscordRestAdapter = {
+    sendDm,
+    sendChannelMessage,
+    editChannelMessage,
+  };
+  return {
+    notifications: createNotificationService({ adapter }),
+    sendDm,
+    sendChannelMessage,
+    editChannelMessage,
+  };
+}
+
+describe('TimerManager integration', () => {
+  let client: Client;
+
+  beforeEach(async () => {
+    client = createDbClient(':memory:');
+    await initSchema(client);
+  });
+
+  afterEach(() => {
+    client.close();
+  });
+
+  it('clamps single setTimeout to <= 6 hours (21,600,000 ms)', async () => {
+    const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    const fake = createFakeClock(startMs);
+    const { notifications } = createMockNotifications();
+    const tm = createTimerManager({
+      client,
+      notifications,
+      clock: fake.clock,
+    });
+
+    await ensureGuildSettings(client, 'g1');
+    await ensureUser(client, 'u1');
+
+    // Insert a running timer ending 10 hours in the future (outside normal 120m UI cap, e.g. long clock skew)
+    const tenHoursLater = new Date(startMs + 10 * 3600_000).toISOString();
+    const res = await client.execute({
+      sql: `INSERT INTO active_pomodoros (
+              guild_id, channel_id, host_user_id, mode, phase, status,
+              cycle_number, total_cycles, work_minutes, short_break_minutes, long_break_minutes,
+              started_at, ends_at, participants
+            ) VALUES ('g1', 'c1', 'u1', 'solo', 'work', 'running', 1, 1, 25, 5, 15, ?, ?, '["u1"]')
+            RETURNING *`,
+      args: [new Date(startMs).toISOString(), tenHoursLater],
+    });
+    const pomoId = Number(res.rows[0].pomodoro_id);
+
+    const report = await tm.rehydrateOnBoot();
+    expect(report.rehydratedFuture).toBe(1);
+    expect(tm.getActiveCount()).toBe(1);
+
+    const scheduled = fake.getScheduled();
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0].delay).toBe(TIMER_CONSTANTS.MAX_TIMEOUT_MS);
+
+    // Firing the 6h clamped wake does NOT complete the timer early (4h remaining)
+    fake.advanceBy(TIMER_CONSTANTS.MAX_TIMEOUT_MS);
+    fake.triggerNext();
+    await tm.waitForPendingWake();
+
+    const rowAfter6h = await getPomodoroById(client, pomoId);
+    expect(rowAfter6h?.status).toBe('running');
+    expect(tm.getActiveCount()).toBe(1);
+    expect(fake.getScheduled()[0].delay).toBe(4 * 3600_000);
+
+    tm.stop();
+  });
+
+  it('recovers 3 overdue tiers accurately on boot without duplicate XP or auto-advance', async () => {
+    const bootMs = Date.UTC(2026, 2, 15, 12, 0, 0);
+    const fake = createFakeClock(bootMs);
+    const { notifications, sendChannelMessage } = createMockNotifications();
+    const onGroupUpdated = vi.fn();
+
+    const tm = createTimerManager({
+      client,
+      notifications,
+      clock: fake.clock,
+      onGroupPomodoroUpdated: onGroupUpdated,
+    });
+
+    await ensureGuildSettings(client, 'g1');
+    await ensureUser(client, 'u-t1');
+    await ensureUser(client, 'u-t2w');
+    await ensureUser(client, 'u-t2b');
+    await ensureUser(client, 'u-t3');
+    await ensureUser(client, 'u-fut');
+
+    // Tier 1: group work overdue by 5 minutes -> completed + credited
+    const t1Start = new Date(bootMs - 30 * 60_000).toISOString();
+    const t1End = new Date(bootMs - 5 * 60_000).toISOString();
+    const t1 = await client.execute({
+      sql: `INSERT INTO active_pomodoros (
+              guild_id, channel_id, message_id, host_user_id, mode, phase, status,
+              cycle_number, total_cycles, work_minutes, short_break_minutes, long_break_minutes,
+              started_at, ends_at, participants
+            ) VALUES ('g1', 'c-t1', 'm-t1', 'u-t1', 'group', 'work', 'running', 1, 4, 25, 5, 15, ?, ?, '["u-t1","u-t2w"]')
+            RETURNING pomodoro_id`,
+      args: [t1Start, t1End],
+    });
+    const t1Id = Number(t1.rows[0].pomodoro_id);
+
+    // Tier 2 work: solo work overdue by 45 minutes -> completed + credited, no auto-advance
+    const t2wStart = new Date(bootMs - 70 * 60_000).toISOString();
+    const t2wEnd = new Date(bootMs - 45 * 60_000).toISOString();
+    const t2w = await client.execute({
+      sql: `INSERT INTO active_pomodoros (
+              guild_id, channel_id, host_user_id, mode, phase, status,
+              cycle_number, total_cycles, work_minutes, short_break_minutes, long_break_minutes,
+              started_at, ends_at, participants
+            ) VALUES ('g1', 'c-t2w', 'u-t2w', 'solo', 'work', 'running', 1, 4, 25, 5, 15, ?, ?, '["u-t2w"]')
+            RETURNING pomodoro_id`,
+      args: [t2wStart, t2wEnd],
+    });
+    const t2wId = Number(t2w.rows[0].pomodoro_id);
+
+    // Tier 2 break: overdue by 30 minutes -> completed with 0 credit, no auto-advance
+    const t2bStart = new Date(bootMs - 35 * 60_000).toISOString();
+    const t2bEnd = new Date(bootMs - 30 * 60_000).toISOString();
+    const t2b = await client.execute({
+      sql: `INSERT INTO active_pomodoros (
+              guild_id, channel_id, host_user_id, mode, phase, status,
+              cycle_number, total_cycles, work_minutes, short_break_minutes, long_break_minutes,
+              started_at, ends_at, participants
+            ) VALUES ('g1', 'c-t2b', 'u-t2b', 'solo', 'short_break', 'running', 1, 4, 25, 5, 15, ?, ?, '["u-t2b"]')
+            RETURNING pomodoro_id`,
+      args: [t2bStart, t2bEnd],
+    });
+    const t2bId = Number(t2b.rows[0].pomodoro_id);
+
+    // Tier 3: overdue by 3 hours -> expired_stale, 0 credit
+    const t3Start = new Date(bootMs - 205 * 60_000).toISOString();
+    const t3End = new Date(bootMs - 180 * 60_000).toISOString();
+    const t3 = await client.execute({
+      sql: `INSERT INTO active_pomodoros (
+              guild_id, channel_id, host_user_id, mode, phase, status,
+              cycle_number, total_cycles, work_minutes, short_break_minutes, long_break_minutes,
+              started_at, ends_at, participants
+            ) VALUES ('g1', 'c-t3', 'u-t3', 'solo', 'work', 'running', 1, 4, 25, 5, 15, ?, ?, '["u-t3"]')
+            RETURNING pomodoro_id`,
+      args: [t3Start, t3End],
+    });
+    const t3Id = Number(t3.rows[0].pomodoro_id);
+
+    // Future: ends in 10m -> stays running
+    await createPomodoro(client, {
+      guildId: 'g1',
+      channelId: 'c-fut',
+      hostUserId: 'u-fut',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 2,
+      nowMs: bootMs - 15 * 60_000,
+    });
+
+    const report = await tm.rehydrateOnBoot();
+    expect(report).toEqual({
+      rehydratedFuture: 1,
+      tier1Recovered: 1,
+      tier2Recovered: 2,
+      tier3ExpiredStale: 1,
+    });
+
+    expect((await getPomodoroById(client, t1Id))?.status).toBe('completed');
+    expect((await getPomodoroById(client, t2wId))?.status).toBe('completed');
+    expect((await getPomodoroById(client, t2bId))?.status).toBe('completed');
+    expect((await getPomodoroById(client, t3Id))?.status).toBe('expired_stale');
+
+    // u-t1 got 25m from Tier 1 group
+    expect((await getUser(client, 'u-t1'))?.total_focus_minutes).toBe(25);
+    // u-t2w got 25m from Tier 1 group + 25m from Tier 2 work = 50m
+    expect((await getUser(client, 'u-t2w'))?.total_focus_minutes).toBe(50);
+    // u-t2b (break) and u-t3 (>2h stale) got 0m
+    expect((await getUser(client, 'u-t2b'))?.total_focus_minutes).toBe(0);
+    expect((await getUser(client, 'u-t3'))?.total_focus_minutes).toBe(0);
+
+    // Group callback fired only for Tier 1 group pomodoro
+    expect(onGroupUpdated).toHaveBeenCalledTimes(1);
+    expect(onGroupUpdated.mock.calls[0][0].pomodoro_id).toBe(t1Id);
+
+    // 4 overdue notifications sent
+    expect(sendChannelMessage).toHaveBeenCalledTimes(4);
+
+    // Verify all study_sessions have xp_earned = 0 and Tier 1 group marked is_coworking = 1
+    const sessions = await client.execute('SELECT * FROM study_sessions');
+    expect(sessions.rows).toHaveLength(3);
+    expect(sessions.rows.every((r) => Number(r.xp_earned) === 0)).toBe(true);
+    const t1Session = sessions.rows.find(
+      (r) => Number(r.pomodoro_id) === t1Id && String(r.user_id) === 'u-t1',
+    );
+    expect(Number(t1Session?.is_coworking)).toBe(1);
+
+    tm.stop();
+  });
+
+  it('prevents double-credit on concurrent onWake vs stopPomodoro race and pre-existing idempotency key', async () => {
+    const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    const fake = createFakeClock(startMs);
+    const { notifications } = createMockNotifications();
+    const tm = createTimerManager({
+      client,
+      notifications,
+      clock: fake.clock,
+    });
+
+    const created = await createPomodoro(client, {
+      guildId: 'g1',
+      channelId: 'c1',
+      hostUserId: 'u1',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: startMs,
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    tm.registerTimer(created.pomodoro);
+    fake.setNow(startMs + 25 * 60_000);
+
+    // Race onWake and stopPomodoro concurrently
+    const [wakeResult, stopResult] = await Promise.all([
+      tm.onWake(),
+      tm.stopPomodoro(created.pomodoro.pomodoro_id, startMs + 25 * 60_000),
+    ]);
+    void wakeResult;
+
+    // Only one should win the transition; total sessions = 1 and user minutes = 25
+    const sessions = await client.execute(
+      "SELECT * FROM study_sessions WHERE user_id = 'u1'",
+    );
+    expect(sessions.rows).toHaveLength(1);
+    expect(Number(sessions.rows[0].duration_minutes)).toBe(25);
+    expect(Number(sessions.rows[0].xp_earned)).toBe(0);
+
+    const user = await getUser(client, 'u1');
+    expect(user?.total_focus_minutes).toBe(25);
+    expect(user?.total_sessions).toBe(1);
+
+    // Second stop call returns stopped: false
+    if (stopResult.stopped) {
+      const finalRow = await getPomodoroById(client, created.pomodoro.pomodoro_id);
+      expect(finalRow?.status).toBe('cancelled');
+    } else {
+      const finalRow = await getPomodoroById(client, created.pomodoro.pomodoro_id);
+      expect(finalRow?.status).toBe('completed');
+    }
+
+    // Verify incrementUserStats is strictly gated on inserted === true even if idempotency_key already exists
+    const created2 = await createPomodoro(client, {
+      guildId: 'g1',
+      channelId: 'c1',
+      hostUserId: 'u1',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: startMs + 30 * 60_000,
+    });
+    expect(created2.ok).toBe(true);
+    if (!created2.ok) return;
+
+    await recordCompletedSessionIdempotent(client, {
+      userId: 'u1',
+      guildId: 'g1',
+      sourceType: 'pomodoro',
+      pomodoroId: created2.pomodoro.pomodoro_id,
+      isCoworking: false,
+      startedAt: created2.pomodoro.started_at,
+      endedAt: new Date(startMs + 55 * 60_000).toISOString(),
+      localDate: '2026-03-15',
+      durationMinutes: 25,
+      idempotencyKey: `pomo:${created2.pomodoro.pomodoro_id}:c1:u1`,
+    });
+
+    tm.registerTimer(created2.pomodoro);
+    fake.setNow(startMs + 55 * 60_000);
+    await tm.onWake();
+
+    // User stats must NOT increment a second time for the duplicate key
+    const userAfterDup = await getUser(client, 'u1');
+    expect(userAfterDup?.total_focus_minutes).toBe(25);
+    expect(userAfterDup?.total_sessions).toBe(1);
+
+    tm.stop();
+  });
+
+  it('computes exact paused, running, and break stop-credit math', async () => {
+    const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    const fake = createFakeClock(startMs);
+    const { notifications } = createMockNotifications();
+    const tm = createTimerManager({
+      client,
+      notifications,
+      clock: fake.clock,
+    });
+
+    // 1) Running < 10m -> 0 credit
+    const p1 = await createPomodoro(client, {
+      guildId: 'g1',
+      channelId: 'c1',
+      hostUserId: 'u-short',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: startMs,
+    });
+    if (!p1.ok) throw new Error('failed p1');
+    const r1 = await tm.stopPomodoro(p1.pomodoro.pomodoro_id, startMs + 9 * 60_000);
+    expect(r1).toMatchObject({ stopped: true, creditedMinutes: 0 });
+    expect((await getUser(client, 'u-short'))?.total_focus_minutes).toBe(0);
+
+    // 2) Running 14m elapsed -> 14m credited
+    const p2 = await createPomodoro(client, {
+      guildId: 'g1',
+      channelId: 'c1',
+      hostUserId: 'u-run',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: startMs,
+    });
+    if (!p2.ok) throw new Error('failed p2');
+    const r2 = await tm.stopPomodoro(p2.pomodoro.pomodoro_id, startMs + 14 * 60_000);
+    expect(r2).toMatchObject({ stopped: true, creditedMinutes: 14 });
+    expect((await getUser(client, 'u-run'))?.total_focus_minutes).toBe(14);
+
+    // 3) Paused at 12m elapsed (13m remaining) and stopped 1 hour later -> still credits 12m
+    const p3 = await createPomodoro(client, {
+      guildId: 'g1',
+      channelId: 'c1',
+      hostUserId: 'u-pause',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: startMs,
+    });
+    if (!p3.ok) throw new Error('failed p3');
+    const paused = await pausePomodoro(
+      client,
+      p3.pomodoro.pomodoro_id,
+      startMs + 12 * 60_000,
+    );
+    expect(paused?.status).toBe('paused');
+    expect(paused?.remaining_seconds).toBe(13 * 60);
+
+    const r3 = await tm.stopPomodoro(p3.pomodoro.pomodoro_id, startMs + 72 * 60_000);
+    expect(r3).toMatchObject({ stopped: true, creditedMinutes: 12 });
+    expect((await getUser(client, 'u-pause'))?.total_focus_minutes).toBe(12);
+
+    // 4) Break phase stop -> 0 credit
+    const p4 = await createPomodoro(client, {
+      guildId: 'g1',
+      channelId: 'c1',
+      hostUserId: 'u-brk',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 15,
+      longBreakMinutes: 20,
+      totalCycles: 2,
+      nowMs: startMs,
+    });
+    if (!p4.ok) throw new Error('failed p4');
+    tm.registerTimer(p4.pomodoro);
+    fake.setNow(startMs + 25 * 60_000);
+    await tm.onWake(); // moves to short_break, credits 25m for cycle 1
+
+    const duringBreak = await getPomodoroById(client, p4.pomodoro.pomodoro_id);
+    expect(duringBreak?.phase).toBe('short_break');
+
+    const r4 = await tm.stopPomodoro(
+      p4.pomodoro.pomodoro_id,
+      startMs + 37 * 60_000,
+    );
+    expect(r4).toMatchObject({ stopped: true, creditedMinutes: 0 });
+    expect((await getUser(client, 'u-brk'))?.total_focus_minutes).toBe(25);
+
+    tm.stop();
+  });
+
+  it('progresses full multi-cycle group state machine (work -> short_break -> work -> long_break -> completed)', async () => {
+    const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    const fake = createFakeClock(startMs);
+    const { notifications } = createMockNotifications();
+    const onGroupUpdated = vi.fn();
+
+    await upsertGuildSettings(client, 'g-multi', {
+      cycles_before_long_break: 2,
+    });
+
+    const tm = createTimerManager({
+      client,
+      notifications,
+      clock: fake.clock,
+      onGroupPomodoroUpdated: onGroupUpdated,
+    });
+
+    const grp = await createPomodoro(client, {
+      guildId: 'g-multi',
+      channelId: 'c-multi',
+      hostUserId: 'u-host',
+      mode: 'group',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 2,
+      nowMs: startMs,
+    });
+    if (!grp.ok) throw new Error('failed create group');
+
+    const joined = await joinGroupPomodoro(
+      client,
+      grp.pomodoro.pomodoro_id,
+      'u-peer',
+    );
+    if (!joined.ok) throw new Error('failed join group');
+
+    tm.registerTimer(joined.pomodoro);
+
+    // Cycle 1 work (25m) -> short_break (5m)
+    fake.advanceBy(25 * 60_000);
+    fake.triggerNext();
+    await tm.waitForPendingWake();
+
+    let state = await getPomodoroById(client, grp.pomodoro.pomodoro_id);
+    expect(state?.phase).toBe('short_break');
+    expect(state?.cycle_number).toBe(1);
+    expect(state?.status).toBe('running');
+
+    // Cycle 1 short_break (5m) -> Cycle 2 work (25m)
+    fake.advanceBy(5 * 60_000);
+    fake.triggerNext();
+    await tm.waitForPendingWake();
+
+    state = await getPomodoroById(client, grp.pomodoro.pomodoro_id);
+    expect(state?.phase).toBe('work');
+    expect(state?.cycle_number).toBe(2);
+    expect(state?.status).toBe('running');
+
+    // Cycle 2 work (25m) -> long_break (15m) because 2 % cycles_before_long_break (2) === 0
+    fake.advanceBy(25 * 60_000);
+    fake.triggerNext();
+    await tm.waitForPendingWake();
+
+    state = await getPomodoroById(client, grp.pomodoro.pomodoro_id);
+    expect(state?.phase).toBe('long_break');
+    expect(state?.cycle_number).toBe(2);
+    expect(state?.status).toBe('running');
+
+    // Cycle 2 long_break (15m) -> completed
+    fake.advanceBy(15 * 60_000);
+    fake.triggerNext();
+    await tm.waitForPendingWake();
+
+    state = await getPomodoroById(client, grp.pomodoro.pomodoro_id);
+    expect(state?.status).toBe('completed');
+    expect(tm.getActiveCount()).toBe(0);
+
+    // Both participants credited 50m across 2 sessions, xp_earned = 0, coworking = 1
+    expect((await getUser(client, 'u-host'))?.total_focus_minutes).toBe(50);
+    expect((await getUser(client, 'u-peer'))?.total_focus_minutes).toBe(50);
+    expect((await getUser(client, 'u-host'))?.total_sessions).toBe(2);
+    expect((await getUser(client, 'u-peer'))?.total_sessions).toBe(2);
+
+    const sessions = await client.execute('SELECT * FROM study_sessions');
+    expect(sessions.rows).toHaveLength(4);
+    expect(sessions.rows.every((r) => Number(r.xp_earned) === 0)).toBe(true);
+    expect(sessions.rows.every((r) => Number(r.is_coworking) === 1)).toBe(true);
+    expect(onGroupUpdated).toHaveBeenCalledTimes(4);
+
+    tm.stop();
+  });
+
+  it('uses guild_settings.pomodoro_channel_id for 50007 DM fallback and channel notices while preserving pomodoro.channel_id on group embed callback', async () => {
+    const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    const fake = createFakeClock(startMs);
+    const { notifications, sendDm, sendChannelMessage } =
+      createMockNotifications();
+    const onGroupUpdated = vi.fn();
+
+    await upsertGuildSettings(client, 'g-setup', {
+      pomodoro_channel_id: 'ch-dedicated-pomo',
+    });
+
+    const tm = createTimerManager({
+      client,
+      notifications,
+      clock: fake.clock,
+      onGroupPomodoroUpdated: onGroupUpdated,
+    });
+
+    // 1) Solo session started in ch-origin with DM closed (50007) -> falls back to ch-dedicated-pomo
+    sendDm.mockRejectedValueOnce({ code: 50007 });
+    const solo = await createPomodoro(client, {
+      guildId: 'g-setup',
+      channelId: 'ch-origin',
+      hostUserId: 'u-dm-closed',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: startMs,
+    });
+    if (!solo.ok) throw new Error('failed solo create');
+
+    tm.registerTimer(solo.pomodoro);
+    fake.advanceBy(25 * 60_000);
+    fake.triggerNext();
+    await tm.waitForPendingWake();
+
+    expect(sendDm).toHaveBeenCalledTimes(1);
+    expect(sendChannelMessage).toHaveBeenCalledWith(
+      'ch-dedicated-pomo',
+      expect.objectContaining({
+        content: expect.stringContaining('<@u-dm-closed>'),
+      }),
+    );
+
+    // 2) Group session started in ch-origin -> channel notice goes to ch-dedicated-pomo,
+    //    while onGroupPomodoroUpdated keeps pomodoro.channel_id === 'ch-origin'
+    const grp = await createPomodoro(client, {
+      guildId: 'g-setup',
+      channelId: 'ch-origin',
+      hostUserId: 'u-grp-host',
+      mode: 'group',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: fake.getNow(),
+    });
+    if (!grp.ok) throw new Error('failed grp create');
+
+    tm.registerTimer(grp.pomodoro);
+    fake.advanceBy(25 * 60_000);
+    fake.triggerNext();
+    await tm.waitForPendingWake();
+
+    expect(sendChannelMessage).toHaveBeenLastCalledWith(
+      'ch-dedicated-pomo',
+      expect.objectContaining({
+        content: expect.stringContaining('<@u-grp-host>'),
+      }),
+    );
+    expect(onGroupUpdated).toHaveBeenCalledTimes(1);
+    expect(onGroupUpdated.mock.calls[0][0].channel_id).toBe('ch-origin');
+
+    // 3) Boot recovery notice also targets ch-dedicated-pomo while preserving channel_id on group callback
+    const overdueRes = await client.execute({
+      sql: `INSERT INTO active_pomodoros (
+              guild_id, channel_id, message_id, host_user_id, mode, phase, status,
+              cycle_number, total_cycles, work_minutes, short_break_minutes, long_break_minutes,
+              started_at, ends_at, participants
+            ) VALUES ('g-setup', 'ch-origin', 'msg-rec', 'u-grp-host', 'group', 'work', 'running', 1, 1, 25, 5, 15, ?, ?, '["u-grp-host"]')
+            RETURNING pomodoro_id`,
+      args: [
+        new Date(fake.getNow() - 30 * 60_000).toISOString(),
+        new Date(fake.getNow() - 5 * 60_000).toISOString(),
+      ],
+    });
+    expect(overdueRes.rows).toHaveLength(1);
+
+    await tm.rehydrateOnBoot();
+    expect(sendChannelMessage).toHaveBeenLastCalledWith(
+      'ch-dedicated-pomo',
+      expect.objectContaining({
+        content: expect.stringContaining('Brief restart recovered'),
+      }),
+    );
+    expect(onGroupUpdated).toHaveBeenCalledTimes(2);
+    expect(onGroupUpdated.mock.calls[1][0].channel_id).toBe('ch-origin');
+
+    tm.stop();
+  });
+});
