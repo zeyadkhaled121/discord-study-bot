@@ -48,6 +48,14 @@ export const HEALTH_CONSTANTS = {
   HEARTBEAT_INTERVAL_MS: 15 * 60_000,
 } as const;
 
+export const VOICE_ALERT_CONSTANTS = {
+  BELL_DURATION_MS: 5_000,
+  CONNECT_TIMEOUT_MS: 10_000,
+  PLAYBACK_FAILSAFE_BUFFER_MS: 2_500,
+  DEDUP_WINDOW_MS: 6_000,
+  MAX_QUEUE_PER_GUILD: 3,
+} as const;
+
 export const POMODORO_PRESETS = {
   '25_5': { work: 25, shortBreak: 5, longBreak: 15, cycles: 4 },
   '50_10': { work: 50, shortBreak: 10, longBreak: 20, cycles: 4 },

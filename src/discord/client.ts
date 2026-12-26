@@ -1,6 +1,6 @@
 import { Client, GatewayIntentBits, Options } from 'discord.js';
 
-export const BOT_INVITE_PERMISSIONS = '274877991936';
+export const BOT_INVITE_PERMISSIONS = '274881137664';
 
 export function createDiscordClient(): Client {
   return new Client({
@@ -13,7 +13,10 @@ export function createDiscordClient(): Client {
     },
     makeCache: Options.cacheWithLimits({
       ...Options.DefaultMakeCacheSettings,
-      GuildMemberManager: 0,
+      GuildMemberManager: {
+        maxSize: 0,
+        keepOverLimit: (member) => member.id === member.client.user?.id,
+      },
       UserManager: 200,
       MessageManager: 25,
       PresenceManager: 0,

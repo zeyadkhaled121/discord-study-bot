@@ -26,6 +26,7 @@ import {
 import { SlidingWindowRateLimiter } from './services/rateLimiter.js';
 import { createTimerManager } from './services/timerManager.js';
 import { createVcTracker } from './services/vcTracker.js';
+import { createVoiceAlertService } from './services/voiceAlertService.js';
 
 async function main(): Promise<void> {
   loadDotEnvIfPresent();
@@ -69,9 +70,15 @@ async function main(): Promise<void> {
   const rateLimiter = new SlidingWindowRateLimiter();
   rateLimiter.startAutoPrune();
 
+  const voiceAlerts = createVoiceAlertService({
+    client: discordClient,
+    logger,
+  });
+
   const timerManager = createTimerManager({
     client: db,
     notifications,
+    voiceAlerts,
     logger,
     onGroupPomodoroUpdated: async (pomo) => {
       if (pomo.mode === 'group' && pomo.message_id) {
@@ -189,6 +196,7 @@ async function main(): Promise<void> {
     heartbeat.stop();
     timerManager.stop();
     rateLimiter.stopAutoPrune();
+    voiceAlerts.stop();
     await notifications.flushAll();
     discordClient.destroy();
     await healthServer.stop().catch(() => {});

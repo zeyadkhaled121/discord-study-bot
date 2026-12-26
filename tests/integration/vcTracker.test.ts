@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Client } from '@libsql/client';
+import type { VoiceState } from 'discord.js';
 import { createDbClient, initSchema } from '../../src/db/client.js';
 import {
   getGuildSettings,
@@ -14,6 +15,7 @@ import {
   openVcSession,
 } from '../../src/db/repositories/sessionRepo.js';
 import { getUser } from '../../src/db/repositories/userRepo.js';
+import { mapDiscordVoiceState } from '../../src/discord/events/voiceStateUpdate.js';
 import {
   createVcTracker,
   GUILD_STAGE_VOICE_CHANNEL_TYPE,
@@ -281,5 +283,58 @@ describe('VcTracker integration', () => {
     expect((await getUser(client, 'u-16h'))?.total_focus_minutes).toBe(30);
     expect((await getUser(client, 'u-short-left'))?.total_focus_minutes).toBe(12);
     expect((await getUser(client, 'u-long-left'))?.total_focus_minutes).toBe(30);
+  });
+
+  it('detects bot self via client.user.id in mapDiscordVoiceState without cached member or user', () => {
+    const baseState = {
+      guild: { id: 'g1', afkChannelId: 'vc-afk' },
+      channelId: 'vc-study',
+      channel: { type: GUILD_VOICE_CHANNEL_TYPE },
+      member: undefined,
+      selfDeaf: true,
+      serverDeaf: false,
+      selfMute: false,
+      suppress: false,
+    };
+
+    const botState = {
+      ...baseState,
+      id: 'bot-1',
+      client: {
+        user: { id: 'bot-1' },
+        users: { cache: new Map() },
+      },
+    } as unknown as VoiceState;
+    expect(mapDiscordVoiceState(botState).isBot).toBe(true);
+
+    const humanState = {
+      ...baseState,
+      id: 'user-1',
+      client: {
+        user: { id: 'bot-1' },
+        users: { cache: new Map() },
+      },
+    } as unknown as VoiceState;
+    expect(mapDiscordVoiceState(humanState).isBot).toBe(false);
+
+    const undefinedClientUserState = {
+      ...baseState,
+      id: 'user-2',
+      client: {
+        user: undefined,
+        users: { cache: new Map() },
+      },
+    } as unknown as VoiceState;
+    expect(mapDiscordVoiceState(undefinedClientUserState).isBot).toBe(false);
+
+    const nullClientUserState = {
+      ...baseState,
+      id: 'user-3',
+      client: {
+        user: null,
+        users: { cache: new Map() },
+      },
+    } as unknown as VoiceState;
+    expect(mapDiscordVoiceState(nullClientUserState).isBot).toBe(false);
   });
 });

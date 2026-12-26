@@ -13,7 +13,12 @@ import {
   pausePomodoro,
 } from '../../src/db/repositories/pomodoroRepo.js';
 import { recordCompletedSessionIdempotent } from '../../src/db/repositories/sessionRepo.js';
-import { ensureUser, getUser } from '../../src/db/repositories/userRepo.js';
+import {
+  ensureUser,
+  getUser,
+  updateUserSettings,
+} from '../../src/db/repositories/userRepo.js';
+import type { AppLogger } from '../../src/logging/logger.js';
 import {
   createNotificationService,
   type DiscordRestAdapter,
@@ -22,6 +27,7 @@ import {
   createTimerManager,
   type TimerClock,
 } from '../../src/services/timerManager.js';
+import type { VoiceAlertPort } from '../../src/services/voiceAlertService.js';
 
 function createFakeClock(initialMs: number) {
   let nowMs = initialMs;
@@ -654,6 +660,379 @@ describe('TimerManager integration', () => {
     );
     expect(onGroupUpdated).toHaveBeenCalledTimes(2);
     expect(onGroupUpdated.mock.calls[1][0].channel_id).toBe('ch-origin');
+
+    tm.stop();
+  });
+
+  it('triggers voiceAlerts across all 4 live processDueTimer transitions for both Solo and Group sessions', async () => {
+    const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    const fake = createFakeClock(startMs);
+    const { notifications } = createMockNotifications();
+    const enqueuePomodoroAlert = vi.fn().mockResolvedValue(undefined);
+    const voiceAlerts: VoiceAlertPort = {
+      enqueuePomodoroAlert,
+      stop: vi.fn(),
+    };
+
+    await upsertGuildSettings(client, 'g-va', {
+      cycles_before_long_break: 2,
+    });
+
+    const tm = createTimerManager({
+      client,
+      notifications,
+      voiceAlerts,
+      clock: fake.clock,
+    });
+
+    // Solo 2-cycle session covers:
+    // 1) work -> short_break ('work_complete')
+    // 2) short_break -> work ('break_complete')
+    // 3) work -> long_break ('work_complete')
+    // 4) long_break -> completed ('pomodoro_complete')
+    const solo2 = await createPomodoro(client, {
+      guildId: 'g-va',
+      channelId: 'c-va-1',
+      hostUserId: 'u-solo-va',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 2,
+      nowMs: fake.getNow(),
+    });
+    if (!solo2.ok) throw new Error('failed solo2 create');
+    tm.registerTimer(solo2.pomodoro);
+
+    const advanceAndWake = async (minutes: number) => {
+      fake.advanceBy(minutes * 60_000);
+      fake.triggerNext();
+      await tm.waitForPendingWake();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    await advanceAndWake(25); // work -> short_break
+    await advanceAndWake(5);  // short_break -> work
+    await advanceAndWake(25); // work -> long_break
+    await advanceAndWake(15); // long_break -> completed
+
+    // Solo 1-cycle session covers branch 2: work -> completed ('pomodoro_complete')
+    const solo1 = await createPomodoro(client, {
+      guildId: 'g-va',
+      channelId: 'c-va-1',
+      hostUserId: 'u-solo-va',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: fake.getNow(),
+    });
+    if (!solo1.ok) throw new Error('failed solo1 create');
+    tm.registerTimer(solo1.pomodoro);
+    await advanceAndWake(25); // work -> completed
+
+    // Group 2-cycle and 1-cycle sessions cover all 4 transitions for group mode
+    const grp2 = await createPomodoro(client, {
+      guildId: 'g-va',
+      channelId: 'c-va-grp',
+      hostUserId: 'u-grp-host',
+      mode: 'group',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 2,
+      nowMs: fake.getNow(),
+    });
+    if (!grp2.ok) throw new Error('failed grp2 create');
+    const joined2 = await joinGroupPomodoro(
+      client,
+      grp2.pomodoro.pomodoro_id,
+      'u-grp-peer',
+    );
+    if (!joined2.ok) throw new Error('failed grp2 join');
+    tm.registerTimer(joined2.pomodoro);
+
+    await advanceAndWake(25); // work -> short_break
+    await advanceAndWake(5);  // short_break -> work
+    await advanceAndWake(25); // work -> long_break
+    await advanceAndWake(15); // long_break -> completed
+
+    const grp1 = await createPomodoro(client, {
+      guildId: 'g-va',
+      channelId: 'c-va-grp',
+      hostUserId: 'u-grp-host',
+      mode: 'group',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: fake.getNow(),
+    });
+    if (!grp1.ok) throw new Error('failed grp1 create');
+    tm.registerTimer(grp1.pomodoro);
+    await advanceAndWake(25); // work -> completed
+
+    expect(enqueuePomodoroAlert.mock.calls.map((c) => c[0])).toEqual([
+      {
+        guildId: 'g-va',
+        participantIds: ['u-solo-va'],
+        hostUserId: 'u-solo-va',
+        reason: 'work_complete',
+        pomodoroId: solo2.pomodoro.pomodoro_id,
+      },
+      {
+        guildId: 'g-va',
+        participantIds: ['u-solo-va'],
+        hostUserId: 'u-solo-va',
+        reason: 'break_complete',
+        pomodoroId: solo2.pomodoro.pomodoro_id,
+      },
+      {
+        guildId: 'g-va',
+        participantIds: ['u-solo-va'],
+        hostUserId: 'u-solo-va',
+        reason: 'work_complete',
+        pomodoroId: solo2.pomodoro.pomodoro_id,
+      },
+      {
+        guildId: 'g-va',
+        participantIds: ['u-solo-va'],
+        hostUserId: 'u-solo-va',
+        reason: 'pomodoro_complete',
+        pomodoroId: solo2.pomodoro.pomodoro_id,
+      },
+      {
+        guildId: 'g-va',
+        participantIds: ['u-solo-va'],
+        hostUserId: 'u-solo-va',
+        reason: 'pomodoro_complete',
+        pomodoroId: solo1.pomodoro.pomodoro_id,
+      },
+      {
+        guildId: 'g-va',
+        participantIds: ['u-grp-host', 'u-grp-peer'],
+        hostUserId: 'u-grp-host',
+        reason: 'work_complete',
+        pomodoroId: grp2.pomodoro.pomodoro_id,
+      },
+      {
+        guildId: 'g-va',
+        participantIds: ['u-grp-host', 'u-grp-peer'],
+        hostUserId: 'u-grp-host',
+        reason: 'break_complete',
+        pomodoroId: grp2.pomodoro.pomodoro_id,
+      },
+      {
+        guildId: 'g-va',
+        participantIds: ['u-grp-host', 'u-grp-peer'],
+        hostUserId: 'u-grp-host',
+        reason: 'work_complete',
+        pomodoroId: grp2.pomodoro.pomodoro_id,
+      },
+      {
+        guildId: 'g-va',
+        participantIds: ['u-grp-host', 'u-grp-peer'],
+        hostUserId: 'u-grp-host',
+        reason: 'pomodoro_complete',
+        pomodoroId: grp2.pomodoro.pomodoro_id,
+      },
+      {
+        guildId: 'g-va',
+        participantIds: ['u-grp-host'],
+        hostUserId: 'u-grp-host',
+        reason: 'pomodoro_complete',
+        pomodoroId: grp1.pomodoro.pomodoro_id,
+      },
+    ]);
+
+    tm.stop();
+  });
+
+  it('skips voiceAlerts for Solo notification_mode: silent and never triggers on stopPomodoro or rehydrateOnBoot', async () => {
+    const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    const fake = createFakeClock(startMs);
+    const { notifications } = createMockNotifications();
+    const enqueuePomodoroAlert = vi.fn().mockResolvedValue(undefined);
+    const voiceAlerts: VoiceAlertPort = {
+      enqueuePomodoroAlert,
+      stop: vi.fn(),
+    };
+
+    await ensureGuildSettings(client, 'g-silent');
+    await updateUserSettings(client, 'u-silent', {
+      notificationMode: 'silent',
+    });
+
+    const tm = createTimerManager({
+      client,
+      notifications,
+      voiceAlerts,
+      clock: fake.clock,
+    });
+
+    // 1) Solo silent -> completes cleanly without voice alert
+    const silentSolo = await createPomodoro(client, {
+      guildId: 'g-silent',
+      channelId: 'c-1',
+      hostUserId: 'u-silent',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: fake.getNow(),
+    });
+    if (!silentSolo.ok) throw new Error('failed silentSolo create');
+    tm.registerTimer(silentSolo.pomodoro);
+    fake.advanceBy(25 * 60_000);
+    fake.triggerNext();
+    await tm.waitForPendingWake();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect((await getPomodoroById(client, silentSolo.pomodoro.pomodoro_id))?.status).toBe('completed');
+    expect(enqueuePomodoroAlert).not.toHaveBeenCalled();
+
+    // 2) stopPomodoro -> does NOT trigger voice alert
+    const stoppedPomo = await createPomodoro(client, {
+      guildId: 'g-silent',
+      channelId: 'c-2',
+      hostUserId: 'u-loud',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: fake.getNow(),
+    });
+    if (!stoppedPomo.ok) throw new Error('failed stoppedPomo create');
+    await tm.stopPomodoro(
+      stoppedPomo.pomodoro.pomodoro_id,
+      fake.getNow() + 10 * 60_000,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(enqueuePomodoroAlert).not.toHaveBeenCalled();
+
+    // 3) rehydrateOnBoot (Tier 1, Tier 2, Tier 3, future) -> does NOT trigger voice alert
+    await ensureUser(client, 'u-loud');
+    await ensureUser(client, 'u-loud2');
+    await ensureUser(client, 'u-loud3');
+    await client.execute({
+      sql: `INSERT INTO active_pomodoros (
+              guild_id, channel_id, host_user_id, mode, phase, status,
+              cycle_number, total_cycles, work_minutes, short_break_minutes, long_break_minutes,
+              started_at, ends_at, participants
+            ) VALUES
+              ('g-silent', 'c-t1', 'u-loud', 'solo', 'work', 'running', 1, 1, 25, 5, 15, ?, ?, '["u-loud"]'),
+              ('g-silent', 'c-t2', 'u-loud2', 'group', 'work', 'running', 1, 1, 25, 5, 15, ?, ?, '["u-loud2"]'),
+              ('g-silent', 'c-t3', 'u-loud3', 'solo', 'work', 'running', 1, 1, 25, 5, 15, ?, ?, '["u-loud3"]')`,
+      args: [
+        new Date(fake.getNow() - 30 * 60_000).toISOString(),
+        new Date(fake.getNow() - 5 * 60_000).toISOString(),
+        new Date(fake.getNow() - 70 * 60_000).toISOString(),
+        new Date(fake.getNow() - 45 * 60_000).toISOString(),
+        new Date(fake.getNow() - 205 * 60_000).toISOString(),
+        new Date(fake.getNow() - 180 * 60_000).toISOString(),
+      ],
+    });
+
+    const report = await tm.rehydrateOnBoot();
+    expect(report).toMatchObject({
+      tier1Recovered: 1,
+      tier2Recovered: 1,
+      tier3ExpiredStale: 1,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(enqueuePomodoroAlert).not.toHaveBeenCalled();
+
+    tm.stop();
+  });
+
+  it('does not break timer state transitions or text/DM notifications when voiceAlerts rejects or throws synchronously', async () => {
+    const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    const fake = createFakeClock(startMs);
+    const { notifications, sendDm, sendChannelMessage } =
+      createMockNotifications();
+    const logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      stop: vi.fn(async () => {}),
+    } as unknown as AppLogger;
+
+    const enqueuePomodoroAlert = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('async voice failure'))
+      .mockImplementationOnce(() => {
+        throw new Error('sync voice failure');
+      });
+    const voiceAlerts: VoiceAlertPort = {
+      enqueuePomodoroAlert,
+      stop: vi.fn(),
+    };
+
+    const tm = createTimerManager({
+      client,
+      notifications,
+      voiceAlerts,
+      logger,
+      clock: fake.clock,
+    });
+
+    // 1) Async rejection on solo completion
+    const solo = await createPomodoro(client, {
+      guildId: 'g-err',
+      channelId: 'c-1',
+      hostUserId: 'u-err-1',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: fake.getNow(),
+    });
+    if (!solo.ok) throw new Error('failed solo create');
+    tm.registerTimer(solo.pomodoro);
+    fake.advanceBy(25 * 60_000);
+    fake.triggerNext();
+    await tm.waitForPendingWake();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect((await getPomodoroById(client, solo.pomodoro.pomodoro_id))?.status).toBe('completed');
+    expect((await getUser(client, 'u-err-1'))?.total_focus_minutes).toBe(25);
+    expect(sendDm).toHaveBeenCalledTimes(1);
+
+    // 2) Synchronous throw on group phase transition
+    const grp = await createPomodoro(client, {
+      guildId: 'g-err',
+      channelId: 'c-2',
+      hostUserId: 'u-err-2',
+      mode: 'group',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 2,
+      nowMs: fake.getNow(),
+    });
+    if (!grp.ok) throw new Error('failed grp create');
+    tm.registerTimer(grp.pomodoro);
+    fake.advanceBy(25 * 60_000);
+    fake.triggerNext();
+    await tm.waitForPendingWake();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const grpRow = await getPomodoroById(client, grp.pomodoro.pomodoro_id);
+    expect(grpRow?.phase).toBe('short_break');
+    expect(grpRow?.status).toBe('running');
+    expect(sendChannelMessage).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledTimes(2);
 
     tm.stop();
   });

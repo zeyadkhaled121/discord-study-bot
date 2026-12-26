@@ -27,6 +27,7 @@ import {
 } from '../db/repositories/userRepo.js';
 import type { AppLogger } from '../logging/logger.js';
 import type { NotificationService } from './notificationService.js';
+import type { VoiceAlertPort, VoiceAlertReason } from './voiceAlertService.js';
 
 export interface TimerClock {
   now: () => number;
@@ -55,6 +56,7 @@ export interface StopPomodoroResult {
 export interface TimerManagerDeps {
   client: Client;
   notifications: NotificationService;
+  voiceAlerts?: VoiceAlertPort;
   logger?: AppLogger;
   clock?: TimerClock;
   onGroupPomodoroUpdated?: (pomodoro: ActivePomodoroRow) => Promise<void> | void;
@@ -69,6 +71,7 @@ const DEFAULT_CLOCK: TimerClock = {
 export class TimerManager {
   private readonly client: Client;
   private readonly notifications: NotificationService;
+  private readonly voiceAlerts?: VoiceAlertPort;
   private readonly logger?: AppLogger;
   private readonly clock: TimerClock;
   private readonly onGroupPomodoroUpdated?: (
@@ -84,6 +87,7 @@ export class TimerManager {
   constructor(deps: TimerManagerDeps) {
     this.client = deps.client;
     this.notifications = deps.notifications;
+    this.voiceAlerts = deps.voiceAlerts;
     this.logger = deps.logger;
     this.clock = deps.clock ?? DEFAULT_CLOCK;
     this.onGroupPomodoroUpdated = deps.onGroupPomodoroUpdated;
@@ -235,10 +239,47 @@ export class TimerManager {
     }
   }
 
+  private triggerVoiceAlert(
+    pomodoro: ActivePomodoroRow,
+    reason: VoiceAlertReason,
+  ): void {
+    if (!this.voiceAlerts || this.stopped) {
+      return;
+    }
+
+    const participantIds =
+      pomodoro.participants.length > 0
+        ? pomodoro.participants
+        : [pomodoro.host_user_id];
+
+    Promise.resolve()
+      .then(() =>
+        this.voiceAlerts!.enqueuePomodoroAlert({
+          guildId: pomodoro.guild_id,
+          participantIds,
+          hostUserId: pomodoro.host_user_id,
+          reason,
+          pomodoroId: pomodoro.pomodoro_id,
+        }),
+      )
+      .catch((err) => {
+        this.logger?.warn(
+          {
+            pomodoroId: pomodoro.pomodoro_id,
+            guildId: pomodoro.guild_id,
+            reason,
+            err: err instanceof Error ? err.message : String(err),
+          },
+          'Voice alert failed',
+        );
+      });
+  }
+
   private async notifyParticipants(
     pomodoro: ActivePomodoroRow,
     contentForUser: (uid: string) => string,
     guildSettings?: GuildSettingsRow,
+    alertReason?: VoiceAlertReason,
   ): Promise<void> {
     const resolvedSettings =
       guildSettings ??
@@ -262,9 +303,13 @@ export class TimerManager {
         { content: message },
         participantIds,
       );
+      if (alertReason) {
+        this.triggerVoiceAlert(pomodoro, alertReason);
+      }
       return;
     }
 
+    let shouldTriggerVoiceAlert = false;
     for (const uid of participantIds) {
       const user = await withDbRetry(
         () => getUser(this.client, uid),
@@ -277,6 +322,13 @@ export class TimerManager {
         fallbackChannelId,
         content: contentForUser(uid),
       });
+      if (mode !== 'silent') {
+        shouldTriggerVoiceAlert = true;
+      }
+    }
+
+    if (alertReason && shouldTriggerVoiceAlert) {
+      this.triggerVoiceAlert(pomodoro, alertReason);
     }
   }
 
@@ -602,6 +654,7 @@ export class TimerManager {
           () =>
             `🍅 Focus cycle **${updated.cycle_number}/${updated.total_cycles}** complete (**${updated.work_minutes}m** logged)! Starting **${breakLabel}** (${breakMinutes}m, ends <t:${endsUnix}:R>).`,
           guildSettings,
+          'work_complete',
         );
       } else {
         const updated = await this.runWriteTransaction(async (tx) => {
@@ -633,6 +686,7 @@ export class TimerManager {
           () =>
             `🎉 Pomodoro complete! All **${updated.total_cycles}** focus cycles finished (**${updated.work_minutes}m** logged for cycle ${updated.cycle_number}).`,
           guildSettings,
+          'pomodoro_complete',
         );
       }
       return;
@@ -675,6 +729,7 @@ export class TimerManager {
         () =>
           `🔔 Break is over! Starting Focus cycle **${updated.cycle_number}/${updated.total_cycles}** (${updated.work_minutes}m, ends <t:${endsUnix}:R>).`,
         guildSettings,
+        'break_complete',
       );
     } else {
       const updated = await this.runWriteTransaction(async (tx) => {
@@ -695,6 +750,7 @@ export class TimerManager {
         () =>
           `🎉 All **${updated.total_cycles}** Pomodoro cycles and final break complete! Great work!`,
         guildSettings,
+        'pomodoro_complete',
       );
     }
   }

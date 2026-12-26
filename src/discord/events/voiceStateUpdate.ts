@@ -13,7 +13,9 @@ export function mapDiscordVoiceState(state: VoiceState): VcVoiceState {
     userId: state.id,
     username,
     displayName,
-    isBot: Boolean(user?.bot),
+    isBot: Boolean(
+      user?.bot || (state.client?.user != null && state.id === state.client.user.id),
+    ),
     channelId: state.channelId ?? null,
     channelType: state.channel?.type ?? null,
     afkChannelId: state.guild.afkChannelId ?? null,

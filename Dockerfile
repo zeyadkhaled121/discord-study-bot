@@ -13,6 +13,7 @@ ENV NODE_OPTIONS=--max-old-space-size=256
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY --from=builder /app/dist ./dist
+COPY assets ./assets
 USER node
 EXPOSE 10000
 CMD ["node", "--max-old-space-size=256", "dist/index.js"]
