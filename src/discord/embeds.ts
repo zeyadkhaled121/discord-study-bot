@@ -9,13 +9,39 @@ import {
 import { LIMITS, renderProgressBar, sanitizeMentionText } from '../config/constants.js';
 import type {
   ActivePomodoroRow,
+  GuildLeaderboardResult,
+  LeaderboardPeriod,
+  LeaderboardSortBy,
   PomodoroPhase,
   PomodoroStatus,
   TaskRow,
+  UserLeaderboardRank,
   UserStatsSummary,
 } from '../db/repositories/types.js';
 
 export type StatsPeriod = 'summary' | 'today' | '7d' | 'all';
+
+export interface StatsProgressionContext {
+  level: number;
+  totalXp: number;
+  xpIntoLevel: number;
+  xpRequiredForNext: number;
+  currentStreak: number;
+  longestStreak: number;
+  freezeTokens: number;
+  unlockedBadgeCount: number;
+  totalBadgeCount: number;
+  recentBadges: Array<{ badgeEmoji: string; name: string }>;
+  comebackLine?: string | null;
+}
+
+export interface BuildLeaderboardEmbedInput {
+  guildName?: string;
+  period: LeaderboardPeriod;
+  sortBy: LeaderboardSortBy;
+  leaderboard: GuildLeaderboardResult;
+  userRank: UserLeaderboardRank | null;
+}
 
 const PHASE_LABELS: Record<PomodoroPhase, string> = {
   work: 'Focus',
@@ -180,6 +206,7 @@ export function buildStatsEmbed(
   stats: UserStatsSummary,
   displayName: string,
   period: StatsPeriod = 'summary',
+  progression?: StatsProgressionContext,
 ): EmbedBuilder {
   const safeName = sanitizeMentionText(displayName || 'Student');
   const dailyBar = renderProgressBar(
@@ -188,12 +215,28 @@ export function buildStatsEmbed(
     10,
   );
 
+  const descriptionLines = [
+    `**Daily Goal (${stats.dailyGoalMinutes}m):**\n\`${dailyBar}\` (${stats.todayMinutes}/${stats.dailyGoalMinutes}m)`,
+  ];
+
+  if (progression) {
+    const xpBar = renderProgressBar(
+      progression.xpIntoLevel,
+      progression.xpRequiredForNext,
+      10,
+    );
+    descriptionLines.push(
+      `**Level ${progression.level}** (${progression.totalXp.toLocaleString('en-US')} XP):\n\`${xpBar}\` (${progression.xpIntoLevel}/${progression.xpRequiredForNext} XP)`,
+    );
+    if (progression.comebackLine) {
+      descriptionLines.push(progression.comebackLine);
+    }
+  }
+
   const embed = new EmbedBuilder()
     .setTitle(`📊 Study Stats — ${safeName}`)
     .setColor(0x5865f2)
-    .setDescription(
-      `**Daily Goal (${stats.dailyGoalMinutes}m):**\n\`${dailyBar}\` (${stats.todayMinutes}/${stats.dailyGoalMinutes}m)`,
-    );
+    .setDescription(descriptionLines.join('\n\n'));
 
   if (period === 'summary' || period === 'today') {
     embed.addFields({
@@ -219,19 +262,113 @@ export function buildStatsEmbed(
     });
   }
 
-  embed.addFields(
-    {
-      name: 'Breakdown',
-      value: `🍅 Pomodoro: ${formatDurationMinutes(stats.pomodoroMinutes)} | 🎙️ Voice: ${formatDurationMinutes(stats.voiceMinutes)}`,
+  embed.addFields({
+    name: 'Breakdown',
+    value: `🍅 Pomodoro: ${formatDurationMinutes(stats.pomodoroMinutes)} | 🎙️ Voice: ${formatDurationMinutes(stats.voiceMinutes)}`,
+    inline: false,
+  });
+
+  if (progression) {
+    const recentText =
+      progression.recentBadges.length > 0
+        ? progression.recentBadges
+            .slice(0, 3)
+            .map((b) => `${b.badgeEmoji} ${sanitizeMentionText(b.name)}`)
+            .join(', ')
+        : 'None unlocked yet';
+    embed.addFields({
+      name: 'Streaks & Badges',
+      value: [
+        `🔥 Streak: **${progression.currentStreak}d** (Best: ${progression.longestStreak}d) • 🧊 Freezes: **${progression.freezeTokens}/2**`,
+        `🏅 Badges: **${progression.unlockedBadgeCount}/${progression.totalBadgeCount}** (${recentText})`,
+        `🌐 TZ: \`${stats.timezone}\``,
+      ].join('\n'),
       inline: false,
-    },
-    {
+    });
+  } else {
+    embed.addFields({
       name: 'Timezone & Phase 1 XP',
       value: `TZ: \`${stats.timezone}\` • Phase 1 tracks study time only (\`xp_earned = 0\`).`,
       inline: false,
-    },
-  );
+    });
+  }
 
+  return embed;
+}
+
+const LEADERBOARD_PERIOD_LABELS: Record<LeaderboardPeriod, string> = {
+  daily: 'Daily',
+  weekly: 'Weekly',
+  all: 'All-Time',
+};
+
+const LEADERBOARD_SORT_LABELS: Record<LeaderboardSortBy, string> = {
+  hours: 'Focus Hours',
+  xp: 'XP',
+};
+
+function sanitizeSingleLineEmbedText(input: string): string {
+  return sanitizeMentionText(
+    input
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/<@!?\d+>/g, '@[user]'),
+  );
+}
+
+export function buildLeaderboardEmbed(
+  input: BuildLeaderboardEmbedInput,
+): EmbedBuilder {
+  const periodLabel = LEADERBOARD_PERIOD_LABELS[input.period];
+  const sortLabel = LEADERBOARD_SORT_LABELS[input.sortBy];
+  const safeGuild = input.guildName
+    ? sanitizeSingleLineEmbedText(input.guildName)
+    : null;
+  const title = safeGuild
+    ? `🏆 ${safeGuild} — ${periodLabel} Leaderboard (${sortLabel})`
+    : `🏆 ${periodLabel} Study Leaderboard (${sortLabel})`;
+
+  const embed = new EmbedBuilder().setTitle(title).setColor(0xf1c40f);
+
+  const totalPages = Math.max(1, input.leaderboard.totalPages);
+  const clampedPage = Math.min(Math.max(1, input.leaderboard.page), totalPages);
+
+  if (
+    input.leaderboard.totalCount === 0 ||
+    input.leaderboard.entries.length === 0
+  ) {
+    embed.setDescription(
+      'No study sessions logged for this period yet. Start a `/pomodoro` or join a tracked study VC to claim #1!',
+    );
+    embed.setFooter({
+      text: 'Page 1/1 • Not ranked yet in this period',
+    });
+    return embed;
+  }
+
+  const lines = input.leaderboard.entries.map((entry) => {
+    const rankIcon =
+      entry.rank === 1
+        ? '🥇'
+        : entry.rank === 2
+          ? '🥈'
+          : entry.rank === 3
+            ? '🥉'
+            : `#${entry.rank}`;
+    const safeName =
+      sanitizeSingleLineEmbedText(
+        entry.displayName || entry.username || 'Student',
+      ) || 'Student';
+    return `${rankIcon} **${safeName}** • Lv.${entry.level} — **${formatDurationMinutes(entry.totalMinutes)}** (${entry.totalXp.toLocaleString('en-US')} XP)`;
+  });
+
+  embed.setDescription(lines.join('\n').slice(0, 4096));
+
+  const footerText = input.userRank
+    ? `Page ${clampedPage}/${totalPages} • Your Rank: #${input.userRank.rank} (${formatDurationMinutes(input.userRank.totalMinutes)} • ${input.userRank.totalXp.toLocaleString('en-US')} XP)`
+    : `Page ${clampedPage}/${totalPages} • Not ranked yet in this period`;
+
+  embed.setFooter({ text: footerText });
   return embed;
 }
 

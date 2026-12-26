@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS users (
     public_wins               INTEGER NOT NULL DEFAULT 1 CHECK (public_wins IN (0, 1)),
     global_leaderboard_opt_in INTEGER NOT NULL DEFAULT 0 CHECK (global_leaderboard_opt_in IN (0, 1)),
     reminder_hour_local       INTEGER CHECK (reminder_hour_local IS NULL OR reminder_hour_local BETWEEN 0 AND 23),
+    last_reminder_date        TEXT,
     created_at                TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at                TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -101,6 +102,8 @@ CREATE TABLE IF NOT EXISTS study_sessions (
     status           TEXT NOT NULL DEFAULT 'active'
                      CHECK (status IN ('active', 'completed', 'cancelled', 'recovered_stale')),
     idempotency_key  TEXT UNIQUE, -- e.g. 'pomo:42:c1:123456789'
+    idle_check_sent_at TEXT,
+    idle_confirmed_at  TEXT,
     created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 

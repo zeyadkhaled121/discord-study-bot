@@ -19,11 +19,15 @@ import { handleVoiceStateUpdateEvent } from './discord/events/voiceStateUpdate.j
 import { HealthcheckHeartbeat } from './health/heartbeat.js';
 import { createHealthServer } from './health/server.js';
 import { createLogger } from './logging/logger.js';
+import { createCelebrationService } from './services/celebrationService.js';
 import {
   createDiscordRestAdapter,
   createNotificationService,
 } from './services/notificationService.js';
+import { createNudgeService } from './services/nudgeService.js';
+import { createProgressionService } from './services/progressionService.js';
 import { SlidingWindowRateLimiter } from './services/rateLimiter.js';
+import { createReminderService } from './services/reminderService.js';
 import { createTimerManager } from './services/timerManager.js';
 import { createVcTracker } from './services/vcTracker.js';
 import { createVoiceAlertService } from './services/voiceAlertService.js';
@@ -75,10 +79,26 @@ async function main(): Promise<void> {
     logger,
   });
 
+  const progressionService = createProgressionService();
+  const celebrationService = createCelebrationService({
+    client: db,
+    notifications,
+    logger,
+  });
+  const nudgeService = createNudgeService();
+  const reminderService = createReminderService({
+    client: db,
+    notifications,
+    logger,
+  });
+
   const timerManager = createTimerManager({
     client: db,
     notifications,
     voiceAlerts,
+    progression: progressionService,
+    celebrations: celebrationService,
+    nudges: nudgeService,
     logger,
     onGroupPomodoroUpdated: async (pomo) => {
       if (pomo.mode === 'group' && pomo.message_id) {
@@ -97,6 +117,10 @@ async function main(): Promise<void> {
 
   const vcTracker = createVcTracker({
     client: db,
+    notifications,
+    progression: progressionService,
+    celebrations: celebrationService,
+    nudges: nudgeService,
     logger,
   });
 
@@ -128,6 +152,9 @@ async function main(): Promise<void> {
     timerManager,
     notifications,
     rateLimiter,
+    vcTracker,
+    progression: progressionService,
+    nudges: nudgeService,
     logger,
   };
 
@@ -141,6 +168,7 @@ async function main(): Promise<void> {
       .then(() => {
         initialReadyDone = true;
         heartbeat.start();
+        reminderService.start();
       })
       .catch((err) => {
         logger.error(
@@ -194,6 +222,8 @@ async function main(): Promise<void> {
     logger.info({ signal }, 'Graceful shutdown initiated');
 
     heartbeat.stop();
+    reminderService.stop();
+    vcTracker.stop();
     timerManager.stop();
     rateLimiter.stopAutoPrune();
     voiceAlerts.stop();

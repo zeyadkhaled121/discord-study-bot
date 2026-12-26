@@ -26,7 +26,13 @@ import {
   incrementUserStats,
 } from '../db/repositories/userRepo.js';
 import type { AppLogger } from '../logging/logger.js';
+import type { CelebrationService } from './celebrationService.js';
 import type { NotificationService } from './notificationService.js';
+import { formatUnlockLines, type NudgeService } from './nudgeService.js';
+import type {
+  ProgressionResult,
+  ProgressionService,
+} from './progressionService.js';
 import type { VoiceAlertPort, VoiceAlertReason } from './voiceAlertService.js';
 
 export interface TimerClock {
@@ -51,12 +57,16 @@ export interface StopPomodoroResult {
   stopped: boolean;
   pomodoro?: ActivePomodoroRow;
   creditedMinutes: number;
+  progressions?: ProgressionResult[];
 }
 
 export interface TimerManagerDeps {
   client: Client;
   notifications: NotificationService;
   voiceAlerts?: VoiceAlertPort;
+  progression?: ProgressionService;
+  celebrations?: CelebrationService;
+  nudges?: NudgeService;
   logger?: AppLogger;
   clock?: TimerClock;
   onGroupPomodoroUpdated?: (pomodoro: ActivePomodoroRow) => Promise<void> | void;
@@ -72,6 +82,9 @@ export class TimerManager {
   private readonly client: Client;
   private readonly notifications: NotificationService;
   private readonly voiceAlerts?: VoiceAlertPort;
+  private readonly progression?: ProgressionService;
+  private readonly celebrations?: CelebrationService;
+  private readonly nudges?: NudgeService;
   private readonly logger?: AppLogger;
   private readonly clock: TimerClock;
   private readonly onGroupPomodoroUpdated?: (
@@ -88,6 +101,9 @@ export class TimerManager {
     this.client = deps.client;
     this.notifications = deps.notifications;
     this.voiceAlerts = deps.voiceAlerts;
+    this.progression = deps.progression;
+    this.celebrations = deps.celebrations;
+    this.nudges = deps.nudges;
     this.logger = deps.logger;
     this.clock = deps.clock ?? DEFAULT_CLOCK;
     this.onGroupPomodoroUpdated = deps.onGroupPomodoroUpdated;
@@ -199,9 +215,10 @@ export class TimerManager {
     creditedMinutes: number,
     endedAtIso: string,
     localDateRefMs: number,
-  ): Promise<void> {
+    isFullCycle: boolean,
+  ): Promise<ProgressionResult[]> {
     if (creditedMinutes < LIMITS.MIN_VALID_SESSION_MIN) {
-      return;
+      return [];
     }
 
     const participantIds =
@@ -211,6 +228,32 @@ export class TimerManager {
     const isCoworking =
       participantIds.length >= 2 &&
       creditedMinutes >= LIMITS.COWORKING_MIN_BLOCK_MIN;
+
+    if (this.progression) {
+      const results: ProgressionResult[] = [];
+      for (const uid of participantIds) {
+        const idempotencyKey = `pomo:${pomodoro.pomodoro_id}:c${pomodoro.cycle_number}:${uid}`;
+        const prog = await this.progression.recordSessionProgression(tx, {
+          kind: 'pomodoro',
+          userId: uid,
+          guildId: pomodoro.guild_id,
+          sourceType: 'pomodoro',
+          pomodoroId: pomodoro.pomodoro_id,
+          channelId: pomodoro.channel_id,
+          isCoworking,
+          isFullCycle,
+          startedAt: pomodoro.started_at,
+          endedAt: endedAtIso,
+          localDateRefMs,
+          durationMinutes: creditedMinutes,
+          idempotencyKey,
+        });
+        if (prog) {
+          results.push(prog);
+        }
+      }
+      return results;
+    }
 
     for (const uid of participantIds) {
       await ensureUser(tx, uid);
@@ -235,6 +278,45 @@ export class TimerManager {
 
       if (inserted) {
         await incrementUserStats(tx, uid, creditedMinutes, 1);
+      }
+    }
+
+    return [];
+  }
+
+  private buildPrivateProgressionLines(prog: ProgressionResult): string[] {
+    const lines = formatUnlockLines(prog);
+    const endNudge = this.nudges?.getEndNudgeFromProgression(prog);
+    if (endNudge) {
+      lines.push(endNudge);
+    }
+    return lines;
+  }
+
+  private async dispatchPostCommitProgressions(
+    progressions: ProgressionResult[],
+    fallbackChannelId: string,
+    sendPrivateFollowUps: boolean,
+  ): Promise<void> {
+    if (progressions.length === 0) {
+      return;
+    }
+
+    for (const prog of progressions) {
+      if (sendPrivateFollowUps && prog.notificationMode !== 'silent') {
+        const lines = this.buildPrivateProgressionLines(prog);
+        if (lines.length > 0) {
+          await this.notifications.notifyUserWithFallback({
+            userId: prog.userId,
+            mode: prog.notificationMode,
+            fallbackChannelId,
+            content: lines.join('\n'),
+          });
+        }
+      }
+
+      if (this.celebrations) {
+        await this.celebrations.dispatchStudyWinsCelebrations(prog);
       }
     }
   }
@@ -393,13 +475,14 @@ export class TimerManager {
 
       if (overdueMs <= TIMER_CONSTANTS.TIER1_OVERDUE_MS) {
         // Tier 1: <= 15m overdue
-        const updated = await this.runWriteTransaction(async (tx) => {
+        const recoveryOutcome = await this.runWriteTransaction(async (tx) => {
           const transitioned = await transitionStatusAtomic(
             tx,
             row.pomodoro_id,
             ['running'],
             'completed',
           );
+          let progressions: ProgressionResult[] = [];
           if (
             transitioned &&
             transitioned.phase === 'work' &&
@@ -407,18 +490,20 @@ export class TimerManager {
           ) {
             const startedMs = Date.parse(transitioned.started_at);
             const refMs = Number.isFinite(startedMs) ? startedMs : nowMs;
-            await this.creditParticipantsIdempotent(
+            progressions = await this.creditParticipantsIdempotent(
               tx,
               transitioned,
               transitioned.work_minutes,
               transitioned.ends_at,
               refMs,
+              true,
             );
           }
-          return transitioned;
+          return { updated: transitioned, progressions };
         });
 
-        if (updated) {
+        if (recoveryOutcome.updated) {
+          const updated = recoveryOutcome.updated;
           report.tier1Recovered += 1;
           this.logger?.info(
             {
@@ -442,16 +527,22 @@ export class TimerManager {
             updated.participants,
           );
           await this.emitGroupUpdated(updated);
+          await this.dispatchPostCommitProgressions(
+            recoveryOutcome.progressions,
+            targetChannelId,
+            true,
+          );
         }
       } else if (overdueMs <= TIMER_CONSTANTS.TIER2_OVERDUE_MS) {
         // Tier 2: 15m < overdue <= 2h
-        const updated = await this.runWriteTransaction(async (tx) => {
+        const recoveryOutcome = await this.runWriteTransaction(async (tx) => {
           const transitioned = await transitionStatusAtomic(
             tx,
             row.pomodoro_id,
             ['running'],
             'completed',
           );
+          let progressions: ProgressionResult[] = [];
           if (
             transitioned &&
             transitioned.phase === 'work' &&
@@ -459,18 +550,20 @@ export class TimerManager {
           ) {
             const startedMs = Date.parse(transitioned.started_at);
             const refMs = Number.isFinite(startedMs) ? startedMs : nowMs;
-            await this.creditParticipantsIdempotent(
+            progressions = await this.creditParticipantsIdempotent(
               tx,
               transitioned,
               transitioned.work_minutes,
               transitioned.ends_at,
               refMs,
+              true,
             );
           }
-          return transitioned;
+          return { updated: transitioned, progressions };
         });
 
-        if (updated) {
+        if (recoveryOutcome.updated) {
+          const updated = recoveryOutcome.updated;
           report.tier2Recovered += 1;
           this.logger?.info(
             {
@@ -494,6 +587,11 @@ export class TimerManager {
             updated.participants,
           );
           await this.emitGroupUpdated(updated);
+          await this.dispatchPostCommitProgressions(
+            recoveryOutcome.progressions,
+            targetChannelId,
+            true,
+          );
         }
       } else {
         // Tier 3: > 2h overdue
@@ -612,7 +710,7 @@ export class TimerManager {
           nowMs + breakMinutes * 60_000,
         ).toISOString();
 
-        const updated = await this.runWriteTransaction(async (tx) => {
+        const txOutcome = await this.runWriteTransaction(async (tx) => {
           const advanced = await advancePhaseAtomic(
             tx,
             current.pomodoro_id,
@@ -626,18 +724,20 @@ export class TimerManager {
           if (!advanced) {
             return null;
           }
-          await this.creditParticipantsIdempotent(
+          const progressions = await this.creditParticipantsIdempotent(
             tx,
             current,
             current.work_minutes,
             nowIso,
             nowMs,
+            true,
           );
-          return advanced;
+          return { updated: advanced, progressions };
         });
-        if (!updated) {
+        if (!txOutcome) {
           return;
         }
+        const { updated, progressions } = txOutcome;
 
         const endsAtMs = Date.parse(updated.ends_at);
         if (Number.isFinite(endsAtMs)) {
@@ -649,15 +749,39 @@ export class TimerManager {
         await this.emitGroupUpdated(updated);
         const breakLabel = isLongBreak ? 'Long Break' : 'Short Break';
         const endsUnix = Math.floor(Date.parse(updated.ends_at) / 1000);
+        const progByUser = new Map(progressions.map((p) => [p.userId, p]));
+        const fallbackChannelId =
+          guildSettings.pomodoro_channel_id ?? updated.channel_id;
+
         await this.notifyParticipants(
           updated,
-          () =>
-            `🍅 Focus cycle **${updated.cycle_number}/${updated.total_cycles}** complete (**${updated.work_minutes}m** logged)! Starting **${breakLabel}** (${breakMinutes}m, ends <t:${endsUnix}:R>).`,
+          (uid) => {
+            const base = `🍅 Focus cycle **${updated.cycle_number}/${updated.total_cycles}** complete (**${updated.work_minutes}m** logged)! Starting **${breakLabel}** (${breakMinutes}m, ends <t:${endsUnix}:R>).`;
+            if (updated.mode !== 'solo') {
+              return base;
+            }
+            const prog = progByUser.get(uid);
+            if (!prog) {
+              return base;
+            }
+            const xpSuffix =
+              prog.xpEarned > 0 ? ` (+${prog.xpEarned} XP)` : '';
+            const extraLines = this.buildPrivateProgressionLines(prog);
+            return extraLines.length > 0
+              ? `${base}${xpSuffix}\n${extraLines.join('\n')}`
+              : `${base}${xpSuffix}`;
+          },
           guildSettings,
           'work_complete',
         );
+
+        await this.dispatchPostCommitProgressions(
+          progressions,
+          fallbackChannelId,
+          updated.mode === 'group',
+        );
       } else {
-        const updated = await this.runWriteTransaction(async (tx) => {
+        const txOutcome = await this.runWriteTransaction(async (tx) => {
           const completed = await transitionStatusAtomic(
             tx,
             current.pomodoro_id,
@@ -667,26 +791,52 @@ export class TimerManager {
           if (!completed) {
             return null;
           }
-          await this.creditParticipantsIdempotent(
+          const progressions = await this.creditParticipantsIdempotent(
             tx,
             current,
             current.work_minutes,
             nowIso,
             nowMs,
+            true,
           );
-          return completed;
+          return { updated: completed, progressions };
         });
-        if (!updated) {
+        if (!txOutcome) {
           return;
         }
+        const { updated, progressions } = txOutcome;
 
         await this.emitGroupUpdated(updated);
+        const progByUser = new Map(progressions.map((p) => [p.userId, p]));
+        const fallbackChannelId =
+          guildSettings.pomodoro_channel_id ?? updated.channel_id;
+
         await this.notifyParticipants(
           updated,
-          () =>
-            `🎉 Pomodoro complete! All **${updated.total_cycles}** focus cycles finished (**${updated.work_minutes}m** logged for cycle ${updated.cycle_number}).`,
+          (uid) => {
+            const base = `🎉 Pomodoro complete! All **${updated.total_cycles}** focus cycles finished (**${updated.work_minutes}m** logged for cycle ${updated.cycle_number}).`;
+            if (updated.mode !== 'solo') {
+              return base;
+            }
+            const prog = progByUser.get(uid);
+            if (!prog) {
+              return base;
+            }
+            const xpSuffix =
+              prog.xpEarned > 0 ? ` (+${prog.xpEarned} XP)` : '';
+            const extraLines = this.buildPrivateProgressionLines(prog);
+            return extraLines.length > 0
+              ? `${base}${xpSuffix}\n${extraLines.join('\n')}`
+              : `${base}${xpSuffix}`;
+          },
           guildSettings,
           'pomodoro_complete',
+        );
+
+        await this.dispatchPostCommitProgressions(
+          progressions,
+          fallbackChannelId,
+          updated.mode === 'group',
         );
       }
       return;
@@ -781,6 +931,7 @@ export class TimerManager {
         }
 
         let creditedMinutes = 0;
+        let progressions: ProgressionResult[] = [];
         if (before.phase === 'work') {
           const remainingSec =
             before.status === 'paused'
@@ -801,12 +952,13 @@ export class TimerManager {
 
           if (creditedMinutes >= LIMITS.MIN_VALID_SESSION_MIN) {
             const nowIso = new Date(nowMs).toISOString();
-            await this.creditParticipantsIdempotent(
+            progressions = await this.creditParticipantsIdempotent(
               tx,
               before,
               creditedMinutes,
               nowIso,
               nowMs,
+              false,
             );
           }
         }
@@ -815,6 +967,7 @@ export class TimerManager {
           stopped: true,
           pomodoro: stoppedRow,
           creditedMinutes,
+          progressions,
         };
       },
     );
@@ -825,6 +978,10 @@ export class TimerManager {
 
     this.unregisterTimer(pomodoroId);
     this.notifications.cancel(pomodoroId);
+
+    if (result.progressions && result.progressions.length > 0 && this.celebrations) {
+      await this.celebrations.dispatchMany(result.progressions);
+    }
 
     return result;
   }

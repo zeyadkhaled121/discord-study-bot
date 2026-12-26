@@ -17,13 +17,15 @@ import {
   resumePomodoro,
   setPomodoroMessageId,
 } from '../../db/repositories/pomodoroRepo.js';
-import { closeAnyOpenVcSessionsForUser } from '../../db/repositories/sessionRepo.js';
 import type { PomodoroMode } from '../../db/repositories/types.js';
 import type { BotDeps } from '../commands/index.js';
 import {
   clampSanitizedGoal,
+  closeVcSessionsOnPomodoroAction,
   extractActorNames,
+  formatStopSummaryContent,
   isGuildAdmin,
+  resolveStartNudgeContent,
 } from '../commands/pomodoro.js';
 import { buildPomodoroActionRows, buildPomodoroEmbed } from '../embeds.js';
 
@@ -118,7 +120,12 @@ export async function handlePomodoroButton(
       return;
     }
 
-    await closeAnyOpenVcSessionsForUser(deps.db, actor.userId, nowMs);
+    await closeVcSessionsOnPomodoroAction(
+      deps,
+      actor.userId,
+      nowMs,
+      joined.pomodoro.channel_id,
+    );
     await interaction.deferUpdate();
 
     const messageId = joined.pomodoro.message_id ?? interaction.message?.id;
@@ -210,7 +217,12 @@ export async function handlePomodoroButton(
           ? updated.participants
           : [updated.host_user_id];
       for (const uid of participantIds) {
-        await closeAnyOpenVcSessionsForUser(deps.db, uid, nowMs);
+        await closeVcSessionsOnPomodoroAction(
+          deps,
+          uid,
+          nowMs,
+          updated.channel_id,
+        );
       }
       deps.timerManager.registerTimer(updated);
     }
@@ -263,20 +275,37 @@ export async function handlePomodoroButton(
         embeds: [buildPomodoroEmbed(result.pomodoro)],
         components: buildPomodoroActionRows(result.pomodoro),
       });
-      return;
+    } else {
+      await interaction.deferUpdate();
+      const messageId = result.pomodoro.message_id ?? interaction.message?.id;
+      if (messageId) {
+        await deps.notifications.editChannelMessage(
+          result.pomodoro.channel_id,
+          messageId,
+          {
+            embeds: [buildPomodoroEmbed(result.pomodoro)],
+            components: buildPomodoroActionRows(result.pomodoro),
+          },
+        );
+      }
     }
 
-    await interaction.deferUpdate();
-    const messageId = result.pomodoro.message_id ?? interaction.message?.id;
-    if (messageId) {
-      await deps.notifications.editChannelMessage(
-        result.pomodoro.channel_id,
-        messageId,
-        {
-          embeds: [buildPomodoroEmbed(result.pomodoro)],
-          components: buildPomodoroActionRows(result.pomodoro),
-        },
+    if (
+      result.progressions &&
+      result.progressions.length > 0 &&
+      typeof interaction.followUp === 'function'
+    ) {
+      const followUpContent = formatStopSummaryContent(
+        deps,
+        result.pomodoro.pomodoro_id,
+        actor.userId,
+        result.creditedMinutes,
+        result.progressions,
       );
+      await interaction.followUp({
+        content: followUpContent,
+        flags: MessageFlags.Ephemeral,
+      });
     }
   }
 }
@@ -428,13 +457,24 @@ export async function handlePomodoroModal(
     return;
   }
 
-  await closeAnyOpenVcSessionsForUser(deps.db, actor.userId, nowMs);
+  await closeVcSessionsOnPomodoroAction(
+    deps,
+    actor.userId,
+    nowMs,
+    interaction.channelId,
+  );
   deps.timerManager.registerTimer(created.pomodoro);
 
+  const startNudge = await resolveStartNudgeContent(
+    deps,
+    actor.userId,
+    nowMs,
+  );
   const names = new Map<string, string>([
     [actor.userId, actor.displayName],
   ]);
   const replyMsg = await interaction.editReply({
+    ...(startNudge ? { content: startNudge } : {}),
     embeds: [buildPomodoroEmbed(created.pomodoro, names)],
     components: buildPomodoroActionRows(created.pomodoro),
   });

@@ -47,6 +47,7 @@ export async function handleReadyEvent(
         guild.id,
         extractGuildVoiceStates(guild),
       );
+      await deps.vcTracker.recoverIdleChecksOnBoot(guild.id);
     } catch (err) {
       deps.logger?.error(
         {
@@ -69,6 +70,7 @@ export async function handleGuildCreateEvent(
       guild.id,
       extractGuildVoiceStates(guild),
     );
+    await vcTracker.recoverIdleChecksOnBoot(guild.id);
   } catch (err) {
     logger?.error(
       {

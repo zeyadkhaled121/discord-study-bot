@@ -6,8 +6,15 @@ import {
 } from 'discord.js';
 import type { AppLogger } from '../../logging/logger.js';
 import type { NotificationService } from '../../services/notificationService.js';
+import type { NudgeService } from '../../services/nudgeService.js';
+import type { ProgressionService } from '../../services/progressionService.js';
 import type { SlidingWindowRateLimiter } from '../../services/rateLimiter.js';
 import type { TimerManager } from '../../services/timerManager.js';
+import type { VcTracker } from '../../services/vcTracker.js';
+import {
+  handleLeaderboardCommand,
+  leaderboardCommandData,
+} from './leaderboard.js';
 import {
   handlePomodoroCommand,
   pomodoroCommandData,
@@ -26,6 +33,9 @@ export interface BotDeps {
   timerManager: TimerManager;
   notifications: NotificationService;
   rateLimiter: SlidingWindowRateLimiter;
+  vcTracker?: VcTracker;
+  progression?: ProgressionService;
+  nudges?: NudgeService;
   logger?: AppLogger;
   now?: () => number;
 }
@@ -36,6 +46,7 @@ export const commandBuilders = [
   todoCommandData,
   statsCommandData,
   settingsCommandData,
+  leaderboardCommandData,
 ] as const;
 
 export async function handleChatInputCommand(
@@ -57,6 +68,9 @@ export async function handleChatInputCommand(
       return;
     case 'settings':
       await handleSettingsCommand(interaction, deps);
+      return;
+    case 'leaderboard':
+      await handleLeaderboardCommand(interaction, deps);
       return;
     default:
       await interaction.reply({
@@ -88,4 +102,6 @@ export {
   settingsCommandData,
   handleSettingsCommand,
   handleSettingsAutocomplete,
+  leaderboardCommandData,
+  handleLeaderboardCommand,
 };

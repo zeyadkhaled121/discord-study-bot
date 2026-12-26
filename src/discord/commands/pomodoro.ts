@@ -11,6 +11,7 @@ import {
   type PermissionsBitField,
 } from 'discord.js';
 import {
+  computeLocalDate,
   LIMITS,
   POMODORO_PRESETS,
   RATE_LIMITS,
@@ -26,14 +27,144 @@ import {
   joinGroupPomodoro,
   setPomodoroMessageId,
 } from '../../db/repositories/pomodoroRepo.js';
-import { closeAnyOpenVcSessionsForUser } from '../../db/repositories/sessionRepo.js';
+import {
+  closeAnyOpenVcSessionsForUser,
+  getUserDailyMinutesOnLocalDate,
+} from '../../db/repositories/sessionRepo.js';
+import { getOrInitStreak } from '../../db/repositories/streakRepo.js';
 import type {
   ActivePomodoroRow,
   PomodoroMode,
 } from '../../db/repositories/types.js';
-import { ensureUser } from '../../db/repositories/userRepo.js';
+import { ensureUser, getUser } from '../../db/repositories/userRepo.js';
+import { dispatchStudyWinsCelebrations } from '../../services/celebrationService.js';
+import {
+  formatUnlockLines,
+  getEndNudge,
+  getStartNudge,
+} from '../../services/nudgeService.js';
+import type { ProgressionResult } from '../../services/progressionService.js';
 import { buildPomodoroActionRows, buildPomodoroEmbed } from '../embeds.js';
 import type { BotDeps } from './index.js';
+
+export async function closeVcSessionsOnPomodoroAction(
+  deps: BotDeps,
+  userId: string,
+  nowMs: number,
+  fallbackChannelId: string,
+): Promise<void> {
+  deps.vcTracker?.cancelIdleTimersForUser(userId);
+  if (!deps.progression) {
+    await closeAnyOpenVcSessionsForUser(deps.db, userId, nowMs);
+    return;
+  }
+
+  const outcome = await deps.progression.closeAnyOpenVcSessionsWithProgression(
+    deps.db,
+    userId,
+    nowMs,
+  );
+
+  for (const prog of outcome.progressions) {
+    if (prog.notificationMode !== 'silent') {
+      const lines = deps.nudges
+        ? deps.nudges.formatPrivateProgressionLines(prog)
+        : (() => {
+            const out = formatUnlockLines(prog);
+            const endNudge = getEndNudge({
+              todayMinutesBefore: prog.todayMinutesBefore,
+              todayMinutesAfter: prog.todayMinutesAfter,
+              dailyGoalMinutes: prog.dailyGoalMinutes,
+              currentStreak: prog.streakResult.streak.current_streak,
+            });
+            if (endNudge) {
+              out.push(endNudge);
+            }
+            return out;
+          })();
+      if (lines.length > 0) {
+        await deps.notifications.notifyUserWithFallback({
+          userId: prog.userId,
+          mode: prog.notificationMode,
+          fallbackChannelId,
+          content: lines.join('\n'),
+        });
+      }
+    }
+
+    await dispatchStudyWinsCelebrations(
+      {
+        client: deps.db,
+        notifications: deps.notifications,
+        logger: deps.logger,
+      },
+      prog,
+    );
+  }
+}
+
+export async function resolveStartNudgeContent(
+  deps: BotDeps,
+  userId: string,
+  nowMs: number,
+): Promise<string | undefined> {
+  const user = await getUser(deps.db, userId);
+  const timezone = user?.timezone ?? 'UTC';
+  const todayLocalDate = computeLocalDate(nowMs, timezone);
+  const streak = await getOrInitStreak(deps.db, userId);
+  const todayMinutes = await getUserDailyMinutesOnLocalDate(
+    deps.db,
+    userId,
+    todayLocalDate,
+  );
+  const nudge = deps.nudges
+    ? deps.nudges.getStartNudge({ streak, todayLocalDate, todayMinutes })
+    : getStartNudge({ streak, todayLocalDate, todayMinutes });
+  return nudge ?? undefined;
+}
+
+export function formatStopSummaryContent(
+  deps: BotDeps,
+  pomodoroId: number,
+  actorUserId: string,
+  creditedMinutes: number,
+  progressions?: ProgressionResult[],
+): string {
+  if (creditedMinutes < LIMITS.MIN_VALID_SESSION_MIN) {
+    return `🛑 Stopped Pomodoro #${pomodoroId}. Ended under 10 minutes (\`0m\` logged).`;
+  }
+
+  if (!progressions || progressions.length === 0) {
+    return `🛑 Stopped Pomodoro #${pomodoroId}. Logged **${creditedMinutes}m** of focus time (\`xp_earned = 0\`).`;
+  }
+
+  const actorProg = progressions.find((p) => p.userId === actorUserId);
+  if (!actorProg) {
+    const sample = progressions[0];
+    return `🛑 Stopped Pomodoro #${pomodoroId}. Logged **${creditedMinutes}m** of focus time (+**${sample.xpEarned} XP**).`;
+  }
+
+  const lines = [
+    `🛑 Stopped Pomodoro #${pomodoroId}. Logged **${creditedMinutes}m** of focus time (+**${actorProg.xpEarned} XP** • Lv.${actorProg.newLevel}).`,
+  ];
+  const extraLines = deps.nudges
+    ? deps.nudges.formatPrivateProgressionLines(actorProg)
+    : (() => {
+        const out = formatUnlockLines(actorProg);
+        const endNudge = getEndNudge({
+          todayMinutesBefore: actorProg.todayMinutesBefore,
+          todayMinutesAfter: actorProg.todayMinutesAfter,
+          dailyGoalMinutes: actorProg.dailyGoalMinutes,
+          currentStreak: actorProg.streakResult.streak.current_streak,
+        });
+        if (endNudge) {
+          out.push(endNudge);
+        }
+        return out;
+      })();
+  lines.push(...extraLines);
+  return lines.join('\n');
+}
 
 export const pomodoroCommandData = new SlashCommandBuilder()
   .setName('pomodoro')
@@ -347,9 +478,19 @@ export async function handlePomodoroCommand(
       return;
     }
 
-    await closeAnyOpenVcSessionsForUser(deps.db, actor.userId, nowMs);
+    await closeVcSessionsOnPomodoroAction(
+      deps,
+      actor.userId,
+      nowMs,
+      interaction.channelId,
+    );
     deps.timerManager.registerTimer(created.pomodoro);
 
+    const startNudge = await resolveStartNudgeContent(
+      deps,
+      actor.userId,
+      nowMs,
+    );
     const names = new Map<string, string>([
       [actor.userId, actor.displayName],
     ]);
@@ -357,6 +498,7 @@ export async function handlePomodoroCommand(
     const components = buildPomodoroActionRows(created.pomodoro);
 
     const replyMsg = await interaction.editReply({
+      ...(startNudge ? { content: startNudge } : {}),
       embeds: [embed],
       components,
     });
@@ -416,7 +558,12 @@ export async function handlePomodoroCommand(
       return;
     }
 
-    await closeAnyOpenVcSessionsForUser(deps.db, actor.userId, nowMs);
+    await closeVcSessionsOnPomodoroAction(
+      deps,
+      actor.userId,
+      nowMs,
+      joined.pomodoro.channel_id,
+    );
 
     if (joined.pomodoro.message_id) {
       deps.notifications.scheduleEmbedEdit(
@@ -483,14 +630,15 @@ export async function handlePomodoroCommand(
       );
     }
 
-    const creditNote =
-      result.creditedMinutes >= LIMITS.MIN_VALID_SESSION_MIN
-        ? `Logged **${result.creditedMinutes}m** of focus time (\`xp_earned = 0\`).`
-        : 'Ended under 10 minutes (`0m` logged).';
+    const content = formatStopSummaryContent(
+      deps,
+      result.pomodoro.pomodoro_id,
+      actor.userId,
+      result.creditedMinutes,
+      result.progressions,
+    );
 
-    await interaction.editReply({
-      content: `🛑 Stopped Pomodoro #${result.pomodoro.pomodoro_id}. ${creditNote}`,
-    });
+    await interaction.editReply({ content });
     return;
   }
 

@@ -56,6 +56,39 @@ export const VOICE_ALERT_CONSTANTS = {
   MAX_QUEUE_PER_GUILD: 3,
 } as const;
 
+export const XP_CONSTANTS = {
+  MIN_SESSION_MINUTES: 10,
+  MIN_BONUS_BLOCK_MINUTES: 20,
+  CYCLE_BONUS_XP: 15,
+  COWORKING_BONUS_XP: 10,
+  SOFT_CAP_TIER1_MINUTES: 360,
+  SOFT_CAP_TIER2_MINUTES: 600,
+  LEVEL_MILESTONE_INTERVAL: 5,
+} as const;
+
+export const STREAK_CONSTANTS = {
+  MIN_DAILY_MINUTES: 25,
+  INITIAL_FREEZE_TOKENS: 1,
+  MAX_FREEZE_TOKENS: 2,
+  EARN_FREEZE_EVERY_DAYS: 7,
+  SPILLOVER_GRACE_HOURS: 2,
+  COMEBACK_AWAY_DAYS: 3,
+  MILESTONE_STREAKS: [7, 30, 100] as const,
+} as const;
+
+export const LEADERBOARD_CONSTANTS = {
+  PAGE_SIZE: 10,
+} as const;
+
+export const VC_IDLE_CONSTANTS = {
+  CHECK_AFTER_MS: 120 * 60_000 + 1_000,
+  RESPONSE_WINDOW_MS: 10 * 60_000,
+} as const;
+
+export const REMINDER_CONSTANTS = {
+  POLL_INTERVAL_MS: 60_000,
+} as const;
+
 export const POMODORO_PRESETS = {
   '25_5': { work: 25, shortBreak: 5, longBreak: 15, cycles: 4 },
   '50_10': { work: 50, shortBreak: 10, longBreak: 20, cycles: 4 },
@@ -64,7 +97,7 @@ export const POMODORO_PRESETS = {
 
 export type PomodoroPresetKey = keyof typeof POMODORO_PRESETS;
 
-const SPILLOVER_GRACE_MS = 2 * 3600_000;
+const SPILLOVER_GRACE_MS = STREAK_CONSTANTS.SPILLOVER_GRACE_HOURS * 3600_000;
 
 export function computePhase1Xp(): 0 {
   return 0;
@@ -76,6 +109,138 @@ export function xpForLevel(level: number): number {
   }
   const l = Math.floor(level);
   return 25 * l * l + 75 * l;
+}
+
+export function levelFromXp(totalXp: number): number {
+  const safeXp =
+    Number.isFinite(totalXp) && totalXp > 0 ? Math.floor(totalXp) : 0;
+  let l = 1 + Math.floor((-75 + Math.sqrt(5625 + 100 * safeXp)) / 50);
+  while (xpForLevel(l) <= safeXp) {
+    l += 1;
+  }
+  while (l > 1 && xpForLevel(l - 1) > safeXp) {
+    l -= 1;
+  }
+  return Math.max(1, l);
+}
+
+export interface LevelProgress {
+  level: number;
+  currentLevelFloorXp: number;
+  nextLevelXp: number;
+  xpIntoLevel: number;
+  xpRequiredForNext: number;
+}
+
+export function getLevelProgress(totalXp: number): LevelProgress {
+  const safeXp =
+    Number.isFinite(totalXp) && totalXp > 0 ? Math.floor(totalXp) : 0;
+  const level = levelFromXp(safeXp);
+  const currentLevelFloorXp = xpForLevel(level - 1);
+  const nextLevelXp = xpForLevel(level);
+  return {
+    level,
+    currentLevelFloorXp,
+    nextLevelXp,
+    xpIntoLevel: Math.max(0, safeXp - currentLevelFloorXp),
+    xpRequiredForNext: nextLevelXp - currentLevelFloorXp,
+  };
+}
+
+export interface Phase2XpInput {
+  durationMinutes: number;
+  priorLocalDayMinutes: number;
+  isFullCycle: boolean;
+  isCoworking: boolean;
+  xpPerMinute?: number;
+  status?: 'completed' | 'recovered_stale' | 'cancelled';
+}
+
+export interface Phase2XpResult {
+  xpEarned: number;
+  baseXp: number;
+  cycleBonus: number;
+  coworkingBonus: number;
+  hitRestSoftCap: boolean;
+}
+
+export function computePhase2Xp(input: Phase2XpInput): Phase2XpResult {
+  const durationMinutes =
+    Number.isFinite(input.durationMinutes) && input.durationMinutes > 0
+      ? Math.floor(input.durationMinutes)
+      : 0;
+  const start =
+    Number.isFinite(input.priorLocalDayMinutes) &&
+    input.priorLocalDayMinutes > 0
+      ? Math.floor(input.priorLocalDayMinutes)
+      : 0;
+  const xpPerMinute =
+    input.xpPerMinute !== undefined && Number.isFinite(input.xpPerMinute)
+      ? Math.floor(input.xpPerMinute)
+      : 1;
+  const end = start + durationMinutes;
+  const status = input.status ?? 'completed';
+  const hitRestSoftCap =
+    status === 'completed' &&
+    durationMinutes >= XP_CONSTANTS.MIN_SESSION_MINUTES &&
+    end > XP_CONSTANTS.SOFT_CAP_TIER2_MINUTES;
+
+  if (
+    status === 'recovered_stale' ||
+    status === 'cancelled' ||
+    durationMinutes < XP_CONSTANTS.MIN_SESSION_MINUTES ||
+    xpPerMinute <= 0
+  ) {
+    return {
+      xpEarned: 0,
+      baseXp: 0,
+      cycleBonus: 0,
+      coworkingBonus: 0,
+      hitRestSoftCap,
+    };
+  }
+
+  const tier100Minutes = Math.max(
+    0,
+    Math.min(end, XP_CONSTANTS.SOFT_CAP_TIER1_MINUTES) - start,
+  );
+  const tier50Minutes = Math.max(
+    0,
+    Math.min(end, XP_CONSTANTS.SOFT_CAP_TIER2_MINUTES) -
+      Math.max(start, XP_CONSTANTS.SOFT_CAP_TIER1_MINUTES),
+  );
+  const baseXp = Math.round(
+    (tier100Minutes * 1.0 + tier50Minutes * 0.5) * xpPerMinute,
+  );
+
+  if (start >= XP_CONSTANTS.SOFT_CAP_TIER2_MINUTES) {
+    return {
+      xpEarned: 0,
+      baseXp: 0,
+      cycleBonus: 0,
+      coworkingBonus: 0,
+      hitRestSoftCap,
+    };
+  }
+
+  const cycleBonus =
+    input.isFullCycle &&
+    durationMinutes >= XP_CONSTANTS.MIN_BONUS_BLOCK_MINUTES
+      ? XP_CONSTANTS.CYCLE_BONUS_XP
+      : 0;
+  const coworkingBonus =
+    input.isCoworking &&
+    durationMinutes >= XP_CONSTANTS.MIN_BONUS_BLOCK_MINUTES
+      ? XP_CONSTANTS.COWORKING_BONUS_XP
+      : 0;
+
+  return {
+    xpEarned: baseXp + cycleBonus + coworkingBonus,
+    baseXp,
+    cycleBonus,
+    coworkingBonus,
+    hitRestSoftCap,
+  };
 }
 
 export function renderProgressBar(
@@ -99,6 +264,7 @@ export function sanitizeMentionText(input: string): string {
   return input
     .replace(/@(everyone|here)/gi, '@\u200b$1')
     .replace(/<@&\d+>/g, '@[role]')
+    .replace(/<@!?\d+>/g, '@[user]')
     .trim();
 }
 
@@ -114,8 +280,7 @@ export function isValidTimezone(tz: string): boolean {
   }
 }
 
-export function computeLocalDate(utcMs: number, timezone = 'UTC'): string {
-  const shiftedMs = utcMs - SPILLOVER_GRACE_MS;
+export function computeWallClockDate(utcMs: number, timezone = 'UTC'): string {
   const tz = isValidTimezone(timezone) ? timezone : 'UTC';
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone: tz,
@@ -123,9 +288,58 @@ export function computeLocalDate(utcMs: number, timezone = 'UTC'): string {
     month: '2-digit',
     day: '2-digit',
   });
-  const parts = formatter.formatToParts(new Date(shiftedMs));
+  const parts = formatter.formatToParts(new Date(utcMs));
   const year = parts.find((p) => p.type === 'year')?.value ?? '1970';
   const month = parts.find((p) => p.type === 'month')?.value ?? '01';
   const day = parts.find((p) => p.type === 'day')?.value ?? '01';
+  return `${year}-${month}-${day}`;
+}
+
+export function computeLocalDate(utcMs: number, timezone = 'UTC'): string {
+  return computeWallClockDate(utcMs - SPILLOVER_GRACE_MS, timezone);
+}
+
+export function computeLocalHour(utcMs: number, timezone = 'UTC'): number {
+  const tz = isValidTimezone(timezone) ? timezone : 'UTC';
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    hour: 'numeric',
+    hourCycle: 'h23',
+  });
+  const parts = formatter.formatToParts(new Date(utcMs));
+  const hourStr = parts.find((p) => p.type === 'hour')?.value ?? '0';
+  const parsed = Number.parseInt(hourStr, 10);
+  if (!Number.isFinite(parsed)) {
+    return 0;
+  }
+  if (parsed === 24) {
+    return 0;
+  }
+  return Math.max(0, Math.min(23, parsed));
+}
+
+function parseYmdToUtcMs(ymd: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
+  if (!match) {
+    throw new Error(`Invalid YYYY-MM-DD calendar date: "${ymd}"`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  return Date.UTC(year, month - 1, day);
+}
+
+export function diffCalendarDays(fromYmd: string, toYmd: string): number {
+  const fromMs = parseYmdToUtcMs(fromYmd);
+  const toMs = parseYmdToUtcMs(toYmd);
+  return Math.round((toMs - fromMs) / 86_400_000);
+}
+
+export function addCalendarDays(ymd: string, deltaDays: number): string {
+  const baseMs = parseYmdToUtcMs(ymd);
+  const next = new Date(baseMs + Math.trunc(deltaDays) * 86_400_000);
+  const year = next.getUTCFullYear();
+  const month = String(next.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(next.getUTCDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 }

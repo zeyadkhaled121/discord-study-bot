@@ -3,8 +3,18 @@ import {
   SlashCommandBuilder,
   type ChatInputCommandInteraction,
 } from 'discord.js';
+import { computeLocalDate, getLevelProgress } from '../../config/constants.js';
+import {
+  getUserAchievements,
+  listAllAchievements,
+} from '../../db/repositories/achievementRepo.js';
 import { getUserStats } from '../../db/repositories/sessionRepo.js';
-import { ensureUser } from '../../db/repositories/userRepo.js';
+import {
+  getOrInitStreak,
+  previewStreakRollover,
+} from '../../db/repositories/streakRepo.js';
+import { ensureUser, getUser } from '../../db/repositories/userRepo.js';
+import { getStatsComebackLine } from '../../services/nudgeService.js';
 import { buildStatsEmbed, type StatsPeriod } from '../embeds.js';
 import type { BotDeps } from './index.js';
 import { extractActorNames } from './pomodoro.js';
@@ -39,8 +49,37 @@ export async function handleStatsCommand(
 
   await ensureUser(deps.db, actor.userId, actor.username, actor.displayName);
   const nowMs = deps.now ? deps.now() : Date.now();
-  const stats = await getUserStats(deps.db, actor.userId, nowMs);
+  const [stats, user, rawStreak, unlockedBadges, allBadges] = await Promise.all([
+    getUserStats(deps.db, actor.userId, nowMs),
+    getUser(deps.db, actor.userId),
+    getOrInitStreak(deps.db, actor.userId),
+    getUserAchievements(deps.db, actor.userId),
+    listAllAchievements(deps.db),
+  ]);
 
-  const embed = buildStatsEmbed(stats, actor.displayName, period);
+  const todayLocalDate = computeLocalDate(nowMs, stats.timezone);
+  const rolledStreak = previewStreakRollover(rawStreak, todayLocalDate).streak;
+  const levelProgress = getLevelProgress(user?.total_xp ?? 0);
+  const comebackLine = deps.nudges
+    ? deps.nudges.getStatsComebackLine({ streak: rolledStreak, todayLocalDate })
+    : getStatsComebackLine({ streak: rolledStreak, todayLocalDate });
+
+  const embed = buildStatsEmbed(stats, actor.displayName, period, {
+    level: levelProgress.level,
+    totalXp: user?.total_xp ?? 0,
+    xpIntoLevel: levelProgress.xpIntoLevel,
+    xpRequiredForNext: levelProgress.xpRequiredForNext,
+    currentStreak: rolledStreak.current_streak,
+    longestStreak: rolledStreak.longest_streak,
+    freezeTokens: rolledStreak.freeze_tokens,
+    unlockedBadgeCount: unlockedBadges.length,
+    totalBadgeCount: allBadges.length,
+    recentBadges: unlockedBadges.slice(0, 3).map((b) => ({
+      badgeEmoji: b.badge_emoji,
+      name: b.name,
+    })),
+    comebackLine,
+  });
+
   await interaction.editReply({ embeds: [embed] });
 }

@@ -1371,10 +1371,14 @@ describe('Gate 2 Empirical Challenger Probes', () => {
         { DISCORD_TOKEN: 't', DISCORD_CLIENT_ID: 'cid-global' },
         { put: putMock },
       );
-      expect(deployRes).toEqual({ scope: 'global', count: 5 });
+      expect(deployRes).toEqual({ scope: 'global', count: 6 });
       expect(putMock).toHaveBeenCalledWith(
         Routes.applicationCommands('cid-global'),
-        expect.any(Object),
+        expect.objectContaining({
+          body: expect.arrayContaining([
+            expect.objectContaining({ name: 'leaderboard', dm_permission: false }),
+          ]),
+        }),
       );
 
       let healthy = true;

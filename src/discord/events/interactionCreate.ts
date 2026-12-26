@@ -12,10 +12,15 @@ import {
   handleTodoModal,
   handleTodoSelectMenu,
 } from '../components/todoComponents.js';
+import {
+  handleVcIdleButton,
+  VC_IDLE_CONFIRM_PREFIX,
+} from '../components/vcIdleComponents.js';
+import type { VcTracker } from '../../services/vcTracker.js';
 
 export async function handleInteractionCreate(
   interaction: Interaction,
-  deps: BotDeps,
+  deps: BotDeps & { vcTracker?: VcTracker },
 ): Promise<void> {
   try {
     if (interaction.isAutocomplete()) {
@@ -31,6 +36,8 @@ export async function handleInteractionCreate(
     if (interaction.isButton()) {
       if (interaction.customId.startsWith('pomo:')) {
         await handlePomodoroButton(interaction, deps);
+      } else if (interaction.customId.startsWith(VC_IDLE_CONFIRM_PREFIX)) {
+        await handleVcIdleButton(interaction, deps);
       }
       return;
     }

@@ -191,6 +191,67 @@ export function createDbClient(url: string, authToken?: string): Client {
   return client;
 }
 
+const PHASE2_COLUMN_MIGRATIONS: ReadonlyArray<{
+  table: 'users' | 'study_sessions';
+  column: string;
+  definition: string;
+}> = [
+  { table: 'users', column: 'last_reminder_date', definition: 'TEXT' },
+  {
+    table: 'study_sessions',
+    column: 'idle_check_sent_at',
+    definition: 'TEXT',
+  },
+  {
+    table: 'study_sessions',
+    column: 'idle_confirmed_at',
+    definition: 'TEXT',
+  },
+];
+
+function isDuplicateColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const msg =
+    'message' in err && typeof (err as { message?: unknown }).message === 'string'
+      ? (err as { message: string }).message
+      : String(err);
+  return /duplicate column name/i.test(msg);
+}
+
+async function applyIdempotentColumnMigrations(client: Client): Promise<void> {
+  const columnsByTable = new Map<string, Set<string>>();
+
+  for (const table of ['users', 'study_sessions'] as const) {
+    const info = await client.execute(`PRAGMA table_info(${table});`);
+    if (info.rows.length > 0) {
+      columnsByTable.set(
+        table,
+        new Set(info.rows.map((row) => String(row.name))),
+      );
+    }
+  }
+
+  for (const migration of PHASE2_COLUMN_MIGRATIONS) {
+    const existingCols = columnsByTable.get(migration.table);
+    if (!existingCols || existingCols.has(migration.column)) {
+      continue;
+    }
+    try {
+      await client.execute(
+        `ALTER TABLE ${migration.table} ADD COLUMN ${migration.column} ${migration.definition};`,
+      );
+      existingCols.add(migration.column);
+    } catch (err) {
+      if (!isDuplicateColumnError(err)) {
+        throw err;
+      }
+      existingCols.add(migration.column);
+    }
+  }
+}
+
 export async function initSchema(
   client: Client,
   schemaPathOrSql?: string,
@@ -210,6 +271,7 @@ export async function initSchema(
 
   await client.execute('PRAGMA foreign_keys = ON;');
   await client.executeMultiple(sql);
+  await applyIdempotentColumnMigrations(client);
 }
 
 function isConstraintError(err: unknown): boolean {

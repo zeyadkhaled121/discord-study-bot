@@ -33,6 +33,7 @@ export interface NotifyUserParams {
   fallbackChannelId: string;
   content: string;
   embeds?: unknown[];
+  components?: unknown[];
 }
 
 export interface NotifyResult {
@@ -278,6 +279,37 @@ export class NotificationService {
     }
   }
 
+  async sendDm(
+    userId: string,
+    payload: MessagePayload,
+  ): Promise<{ sent: boolean; closedDm: boolean }> {
+    try {
+      const dmPayload = normalizePayload(
+        payload,
+        payload.allowed_mentions?.users,
+      );
+      await this.adapter.sendDm(userId, dmPayload);
+      return { sent: true, closedDm: false };
+    } catch (err) {
+      if (isDiscordErrorCode(err, 50007)) {
+        this.logger?.debug(
+          { userId },
+          'DM closed (Discord 50007); skipping without channel fallback',
+        );
+        return { sent: false, closedDm: true };
+      }
+
+      this.logger?.warn(
+        {
+          userId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'Failed to send DM',
+      );
+      return { sent: false, closedDm: false };
+    }
+  }
+
   async notifyUserWithFallback(params: NotifyUserParams): Promise<NotifyResult> {
     if (params.mode === 'silent') {
       return { deliveredVia: 'silent' };
@@ -289,6 +321,7 @@ export class NotificationService {
         {
           content: `<@${params.userId}> ${params.content}`,
           embeds: params.embeds,
+          components: params.components,
         },
         [params.userId],
       );
@@ -300,6 +333,7 @@ export class NotificationService {
       const dmPayload = normalizePayload({
         content: params.content,
         embeds: params.embeds,
+        components: params.components,
       });
       await this.adapter.sendDm(params.userId, dmPayload);
       return { deliveredVia: 'dm' };
@@ -310,6 +344,7 @@ export class NotificationService {
           {
             content: `<@${params.userId}> ${params.content} *(DMs are closed; enable DMs or switch \`/settings notification_mode\`)*`,
             embeds: params.embeds,
+            components: params.components,
           },
           [params.userId],
         );

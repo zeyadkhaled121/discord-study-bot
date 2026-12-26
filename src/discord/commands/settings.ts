@@ -40,6 +40,18 @@ export const settingsCommandData = new SlashCommandBuilder()
     opt
       .setName('public_wins')
       .setDescription('Opt in to celebrating milestones in #study-wins'),
+  )
+  .addIntegerOption((opt) =>
+    opt
+      .setName('reminder_hour')
+      .setDescription('Local hour (0–23) for a once-daily study reminder DM')
+      .setMinValue(0)
+      .setMaxValue(23),
+  )
+  .addBooleanOption((opt) =>
+    opt
+      .setName('disable_reminder')
+      .setDescription('Disable your daily study reminder DM'),
   );
 
 let cachedTimezones: string[] | null = null;
@@ -88,6 +100,27 @@ export async function handleSettingsCommand(
   const notificationModeRaw = interaction.options.getString('notification_mode');
   const dailyGoalMinutes = interaction.options.getInteger('daily_goal_minutes');
   const publicWins = interaction.options.getBoolean('public_wins');
+  const reminderHour = interaction.options.getInteger('reminder_hour');
+  const disableReminder = interaction.options.getBoolean('disable_reminder');
+
+  if (reminderHour !== null && disableReminder === true) {
+    await interaction.reply({
+      content: 'Choose either `reminder_hour` or `disable_reminder`, not both.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (
+    reminderHour !== null &&
+    (!Number.isInteger(reminderHour) || reminderHour < 0 || reminderHour > 23)
+  ) {
+    await interaction.reply({
+      content: '`reminder_hour` must be an integer between `0` and `23`.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
 
   if (timezone !== null && !isValidTimezone(timezone)) {
     await interaction.reply({
@@ -126,6 +159,13 @@ export async function handleSettingsCommand(
     notificationMode = notificationModeRaw;
   }
 
+  const reminderHourPatch: number | null | undefined =
+    disableReminder === true
+      ? null
+      : reminderHour !== null
+        ? reminderHour
+        : undefined;
+
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const updated = await updateUserSettings(deps.db, actor.userId, {
@@ -133,9 +173,17 @@ export async function handleSettingsCommand(
     ...(notificationMode !== undefined ? { notificationMode } : {}),
     ...(dailyGoalMinutes !== null ? { dailyGoalMinutes } : {}),
     ...(publicWins !== null ? { publicWins } : {}),
+    ...(reminderHourPatch !== undefined
+      ? { reminderHourLocal: reminderHourPatch }
+      : {}),
     username: actor.username,
     displayName: actor.displayName,
   });
+
+  const reminderDisplay =
+    updated.reminder_hour_local !== null
+      ? `${String(updated.reminder_hour_local).padStart(2, '0')}:00 local`
+      : 'Disabled';
 
   await interaction.editReply({
     content: [
@@ -144,6 +192,7 @@ export async function handleSettingsCommand(
       `• Notification Mode: \`${updated.notification_mode}\``,
       `• Daily Goal: **${updated.daily_goal_minutes}m**`,
       `• Public Wins: ${updated.public_wins === 1 ? 'Enabled' : 'Disabled'}`,
+      `• Daily Reminder: ${reminderDisplay}`,
     ].join('\n'),
   });
 }

@@ -32,6 +32,7 @@ export interface UserRow {
   public_wins: number;
   global_leaderboard_opt_in: number;
   reminder_hour_local: number | null;
+  last_reminder_date: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -95,6 +96,8 @@ export interface StudySessionRow {
   xp_earned: number;
   status: SessionStatus;
   idempotency_key: string | null;
+  idle_check_sent_at: string | null;
+  idle_confirmed_at: string | null;
   created_at: string;
 }
 
@@ -122,4 +125,72 @@ export interface UserStatsSummary {
   voiceMinutes: number;
   dailyGoalMinutes: number;
   timezone: string;
+}
+
+export type AchievementCategory =
+  | 'consistency'
+  | 'milestones'
+  | 'group_study'
+  | 'deep_work';
+
+export interface AchievementRow {
+  achievement_id: string;
+  name: string;
+  description: string;
+  category: AchievementCategory;
+  threshold_value: number;
+  xp_reward: number;
+  badge_emoji: string;
+  is_active: number;
+}
+
+export interface UserAchievementRow {
+  user_id: string;
+  achievement_id: string;
+  unlocked_at: string;
+  progress_value: number;
+}
+
+export interface UnlockedAchievementDetail extends AchievementRow {
+  unlocked_at: string;
+  progress_value: number;
+}
+
+export interface StreakRow {
+  user_id: string;
+  current_streak: number;
+  longest_streak: number;
+  last_study_date: string | null;
+  freeze_tokens: number;
+  last_freeze_used_date: string | null;
+  updated_at: string;
+}
+
+export type LeaderboardPeriod = 'daily' | 'weekly' | 'all';
+export type LeaderboardSortBy = 'hours' | 'xp';
+
+export interface LeaderboardEntry {
+  rank: number;
+  userId: string;
+  username: string;
+  displayName: string;
+  level: number;
+  totalMinutes: number;
+  totalXp: number;
+  sessionCount: number;
+}
+
+export interface GuildLeaderboardResult {
+  entries: LeaderboardEntry[];
+  totalCount: number;
+  page: number;
+  totalPages: number;
+}
+
+export interface UserLeaderboardRank {
+  rank: number;
+  totalCount: number;
+  totalMinutes: number;
+  totalXp: number;
+  sessionCount: number;
 }

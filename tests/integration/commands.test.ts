@@ -23,6 +23,7 @@ import {
   openVcSession,
   recordCompletedSessionIdempotent,
 } from '../../src/db/repositories/sessionRepo.js';
+import { getOrInitStreak } from '../../src/db/repositories/streakRepo.js';
 import { addTask, listTasks } from '../../src/db/repositories/taskRepo.js';
 import { ensureUser, getUser } from '../../src/db/repositories/userRepo.js';
 import {
@@ -38,8 +39,11 @@ import {
   createNotificationService,
   type DiscordRestAdapter,
 } from '../../src/services/notificationService.js';
+import { createNudgeService } from '../../src/services/nudgeService.js';
+import { createProgressionService } from '../../src/services/progressionService.js';
 import { SlidingWindowRateLimiter } from '../../src/services/rateLimiter.js';
 import { createTimerManager } from '../../src/services/timerManager.js';
+import { createVcTracker } from '../../src/services/vcTracker.js';
 
 interface MockCommandOptions {
   commandName: string;
@@ -197,15 +201,26 @@ describe('Discord Slash Commands Integration', () => {
     };
 
     const notifications = createNotificationService({ adapter });
+    const progression = createProgressionService();
+    const nudges = createNudgeService();
     const rateLimiter = new SlidingWindowRateLimiter(() => nowMs);
     const timerManager = createTimerManager({
       client: db,
       notifications,
+      progression,
+      nudges,
       clock: {
         now: () => nowMs,
         setTimeout: globalThis.setTimeout.bind(globalThis),
         clearTimeout: globalThis.clearTimeout.bind(globalThis),
       },
+    });
+    const vcTracker = createVcTracker({
+      client: db,
+      now: () => nowMs,
+      notifications,
+      progression,
+      nudges,
     });
 
     deps = {
@@ -213,11 +228,15 @@ describe('Discord Slash Commands Integration', () => {
       timerManager,
       notifications,
       rateLimiter,
+      vcTracker,
+      progression,
+      nudges,
       now: () => nowMs,
     };
   });
 
   afterEach(() => {
+    deps.vcTracker?.stop();
     deps.timerManager.stop();
     deps.rateLimiter.stopAutoPrune();
     db.close();
@@ -287,12 +306,12 @@ describe('Discord Slash Commands Integration', () => {
       expect(row?.message_id).toBeNull();
       expect(deps.timerManager.getActiveCount()).toBe(1);
 
-      // VC session closed so there is no double-counting
+      // VC session closed so there is no double-counting, awarding Phase 2 XP
       const openVc = await getOpenVcSession(db, 'user-1', 'guild-1');
       expect(openVc).toBeNull();
       const user = await getUser(db, 'user-1');
       expect(user?.total_focus_minutes).toBe(15);
-      expect(user?.total_xp).toBe(0);
+      expect(user?.total_xp).toBe(15);
     });
 
     it('starts group preset publicly, saves message_id, and enforces single-active-Pomodoro', async () => {
@@ -396,7 +415,7 @@ describe('Discord Slash Commands Integration', () => {
       expect(editChannelMessage).toHaveBeenCalledTimes(1);
     });
 
-    it('enforces host or guild-admin validation on /pomodoro stop and credits >=10m with xp_earned = 0', async () => {
+    it('enforces host or guild-admin validation on /pomodoro stop and credits >=10m with Phase 2 XP', async () => {
       const start = createMockChatInteraction({
         commandName: 'pomodoro',
         subcommand: 'start',
@@ -429,9 +448,9 @@ describe('Discord Slash Commands Integration', () => {
         admin: true,
       });
       await handleChatInputCommand(adminStop.interaction, deps);
-      expect((adminStop.edits[0] as { content: string }).content).toContain(
-        '12m',
-      );
+      const stopContent = (adminStop.edits[0] as { content: string }).content;
+      expect(stopContent).toContain('12m');
+      expect(stopContent).toContain('12 XP');
 
       const sessions = await db.execute({
         sql: 'SELECT duration_minutes, xp_earned FROM study_sessions WHERE user_id = ?',
@@ -439,7 +458,62 @@ describe('Discord Slash Commands Integration', () => {
       });
       expect(sessions.rows).toHaveLength(1);
       expect(Number(sessions.rows[0].duration_minutes)).toBe(12);
-      expect(Number(sessions.rows[0].xp_earned)).toBe(0);
+      expect(Number(sessions.rows[0].xp_earned)).toBe(12);
+    });
+
+    it('attaches contextual start/comeback nudges on /pomodoro start, cancels VC idle timers, and shows XP/unlocks on /pomodoro stop', async () => {
+      // Seed user with a stale broken streak (last studied 4 days ago, 1 freeze token -> missed 3 days -> broken -> comeback)
+      await ensureGuildSettings(db, 'guild-1');
+      await ensureUser(db, 'u-nudge', 'nudger', 'Nudger');
+      await getOrInitStreak(db, 'u-nudge');
+      await db.execute({
+        sql: "UPDATE streaks SET current_streak = 6, longest_streak = 6, last_study_date = '2026-03-11', freeze_tokens = 1 WHERE user_id = 'u-nudge'",
+        args: [],
+      });
+
+      const cancelSpy = vi.spyOn(deps.vcTracker!, 'cancelIdleTimersForUser');
+      const comebackStart = createMockChatInteraction({
+        commandName: 'pomodoro',
+        subcommand: 'start',
+        userId: 'u-nudge',
+        strings: { mode: 'solo', preset: '50_10' },
+      });
+      await handleChatInputCommand(comebackStart.interaction, deps);
+      expect(cancelSpy).toHaveBeenCalledWith('u-nudge');
+      expect((comebackStart.edits[0] as { content?: string }).content).toContain(
+        'Welcome back',
+      );
+
+      // Stop after 50m -> earns 50 XP + unlocks deep_50_1 (+30 XP) -> 80 XP total
+      nowMs += 50 * 60_000;
+      const stopCmd = createMockChatInteraction({
+        commandName: 'pomodoro',
+        subcommand: 'stop',
+        userId: 'u-nudge',
+      });
+      await handleChatInputCommand(stopCmd.interaction, deps);
+      const stopText = (stopCmd.edits[0] as { content: string }).content;
+      expect(stopText).toContain('50 XP');
+      expect(stopText).toContain('Locked In');
+
+      // Active streak <25m today -> streak extension start nudge
+      nowMs += 60_000;
+      await ensureUser(db, 'u-streak-nudge', 'sn', 'SN');
+      await getOrInitStreak(db, 'u-streak-nudge');
+      await db.execute({
+        sql: "UPDATE streaks SET current_streak = 3, longest_streak = 3, last_study_date = '2026-03-14', freeze_tokens = 1 WHERE user_id = 'u-streak-nudge'",
+        args: [],
+      });
+      const streakStart = createMockChatInteraction({
+        commandName: 'pomodoro',
+        subcommand: 'start',
+        userId: 'u-streak-nudge',
+        strings: { mode: 'solo', preset: '25_5' },
+      });
+      await handleChatInputCommand(streakStart.interaction, deps);
+      expect((streakStart.edits[0] as { content?: string }).content).toContain(
+        '25m more today to extend your 3-day streak',
+      );
     });
 
     it('rejects /pomodoro join with an explicit pomodoro_id from another guild and leaves participants unchanged', async () => {
@@ -648,9 +722,23 @@ describe('Discord Slash Commands Integration', () => {
   });
 
   describe('/stats and /settings', () => {
-    it('renders /stats with Unicode progress bar and Phase 1 xp_earned = 0 note', async () => {
+    it('renders /stats with Phase 2 level/XP, rolled-over streak, badge count, comeback line, and 3 fields on single-period views', async () => {
       await ensureGuildSettings(db, 'guild-1');
       await ensureUser(db, 'user-1', 'alice', 'Alice');
+      await db.execute({
+        sql: "UPDATE users SET total_xp = 150, level = 2 WHERE user_id = 'user-1'",
+        args: [],
+      });
+      await getOrInitStreak(db, 'user-1');
+      await db.execute({
+        sql: "UPDATE streaks SET current_streak = 4, longest_streak = 7, last_study_date = '2026-03-10', freeze_tokens = 1 WHERE user_id = 'user-1'",
+        args: [],
+      });
+      await db.execute({
+        sql: "INSERT INTO user_achievements (user_id, achievement_id, progress_value) VALUES ('user-1', 'streak_7', 7)",
+        args: [],
+      });
+
       await recordCompletedSessionIdempotent(db, {
         userId: 'user-1',
         guildId: 'guild-1',
@@ -660,6 +748,7 @@ describe('Discord Slash Commands Integration', () => {
         endedAt: new Date(nowMs).toISOString(),
         localDate: '2026-03-15',
         durationMinutes: 30,
+        xpEarned: 30,
         idempotencyKey: 'stats-test-1',
       });
 
@@ -674,10 +763,33 @@ describe('Discord Slash Commands Integration', () => {
       };
       const json = edit.embeds[0].toJSON();
       expect(json.description).toContain('█████░░░░░ 50%');
-      expect(JSON.stringify(json.fields)).toContain('xp_earned = 0');
+      expect(json.description).toContain('Level 2');
+      expect(json.description).toContain('150 XP');
+      expect(json.description).toContain('Welcome back');
+
+      const streakField = json.fields?.find((f) => f.name === 'Streaks & Badges');
+      expect(streakField).toBeDefined();
+      // Rolled-over streak resets 4 -> 0 (missed 4 days > 1 freeze, consuming 1 -> 0 tokens)
+      expect(streakField!.value).toContain('Streak: **0d** (Best: 7d)');
+      expect(streakField!.value).toContain('Freezes: **0/2**');
+      expect(streakField!.value).toContain('Badges: **1/16**');
+      expect(streakField!.value).toContain('Habit Builder');
+
+      // Single-period view keeps exactly 3 fields
+      const todayMock = createMockChatInteraction({
+        commandName: 'stats',
+        strings: { period: 'today' },
+      });
+      await handleChatInputCommand(todayMock.interaction, deps);
+      const todayJson = (
+        todayMock.edits[0] as {
+          embeds: Array<{ toJSON: () => { fields?: Array<{ name: string }> } }>;
+        }
+      ).embeds[0].toJSON();
+      expect(todayJson.fields).toHaveLength(3);
     });
 
-    it('provides <=25 IANA timezone autocomplete choices and validates /settings server-side', async () => {
+    it('provides <=25 IANA timezone autocomplete choices, validates /settings, and configures reminder_hour/disable_reminder', async () => {
       const auto = createMockAutocomplete('settings', 'timezone', 'America/');
       await handleAutocomplete(auto.interaction);
       expect(auto.responses).toHaveLength(1);
@@ -697,13 +809,27 @@ describe('Discord Slash Commands Integration', () => {
         }),
       );
 
+      // Dual-option rejection: reminder_hour + disable_reminder: true
+      const conflictSettings = createMockChatInteraction({
+        commandName: 'settings',
+        integers: { reminder_hour: 9 },
+        booleans: { disable_reminder: true },
+      });
+      await handleChatInputCommand(conflictSettings.interaction, deps);
+      expect(conflictSettings.replyMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          content: 'Choose either `reminder_hour` or `disable_reminder`, not both.',
+          flags: MessageFlags.Ephemeral,
+        }),
+      );
+
       const validSettings = createMockChatInteraction({
         commandName: 'settings',
         strings: {
           timezone: 'America/New_York',
           notification_mode: 'channel',
         },
-        integers: { daily_goal_minutes: 120 },
+        integers: { daily_goal_minutes: 120, reminder_hour: 9 },
         booleans: { public_wins: false },
       });
       await handleChatInputCommand(validSettings.interaction, deps);
@@ -712,11 +838,25 @@ describe('Discord Slash Commands Integration', () => {
       expect(user?.notification_mode).toBe('channel');
       expect(user?.daily_goal_minutes).toBe(120);
       expect(user?.public_wins).toBe(0);
+      expect(user?.reminder_hour_local).toBe(9);
+      expect((validSettings.edits[0] as { content: string }).content).toContain(
+        'Daily Reminder: 09:00 local',
+      );
+
+      const disableSettings = createMockChatInteraction({
+        commandName: 'settings',
+        booleans: { disable_reminder: true },
+      });
+      await handleChatInputCommand(disableSettings.interaction, deps);
+      expect((await getUser(db, 'user-1'))?.reminder_hour_local).toBeNull();
+      expect((disableSettings.edits[0] as { content: string }).content).toContain(
+        'Daily Reminder: Disabled',
+      );
     });
   });
 
   describe('deployCommands', () => {
-    it('builds all 5 slash commands and deploys via PUT without running on import', async () => {
+    it('builds all 6 slash commands and deploys via PUT without running on import', async () => {
       const payloads = buildCommandPayloads();
       expect(payloads.map((p) => p.name)).toEqual([
         'pomodoro',
@@ -724,6 +864,7 @@ describe('Discord Slash Commands Integration', () => {
         'todo',
         'stats',
         'settings',
+        'leaderboard',
       ]);
 
       const putMock = vi.fn().mockResolvedValue(undefined);
@@ -736,7 +877,7 @@ describe('Discord Slash Commands Integration', () => {
         { put: putMock },
       );
 
-      expect(res).toEqual({ scope: 'guild', count: 5 });
+      expect(res).toEqual({ scope: 'guild', count: 6 });
       expect(putMock).toHaveBeenCalledWith(
         Routes.applicationGuildCommands('client-123', 'guild-456'),
         { body: payloads },
