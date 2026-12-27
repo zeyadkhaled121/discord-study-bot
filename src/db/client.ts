@@ -192,7 +192,7 @@ export function createDbClient(url: string, authToken?: string): Client {
 }
 
 const PHASE2_COLUMN_MIGRATIONS: ReadonlyArray<{
-  table: 'users' | 'study_sessions';
+  table: 'users' | 'study_sessions' | 'active_pomodoros';
   column: string;
   definition: string;
 }> = [
@@ -206,6 +206,11 @@ const PHASE2_COLUMN_MIGRATIONS: ReadonlyArray<{
     table: 'study_sessions',
     column: 'idle_confirmed_at',
     definition: 'TEXT',
+  },
+  {
+    table: 'active_pomodoros',
+    column: 'phase_credited_minutes',
+    definition: 'INTEGER NOT NULL DEFAULT 0',
   },
 ];
 
@@ -223,7 +228,11 @@ function isDuplicateColumnError(err: unknown): boolean {
 async function applyIdempotentColumnMigrations(client: Client): Promise<void> {
   const columnsByTable = new Map<string, Set<string>>();
 
-  for (const table of ['users', 'study_sessions'] as const) {
+  for (const table of [
+    'users',
+    'study_sessions',
+    'active_pomodoros',
+  ] as const) {
     const info = await client.execute(`PRAGMA table_info(${table});`);
     if (info.rows.length > 0) {
       columnsByTable.set(

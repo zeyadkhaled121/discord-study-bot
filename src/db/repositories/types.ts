@@ -74,6 +74,7 @@ export interface ActivePomodoroRow {
   started_at: string;
   ends_at: string;
   remaining_seconds: number | null;
+  phase_credited_minutes: number;
   participants: string[];
   version: number;
   created_at: string;

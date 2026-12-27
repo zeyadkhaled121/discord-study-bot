@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS active_pomodoros (
     started_at          TEXT NOT NULL,
     ends_at             TEXT NOT NULL,
     remaining_seconds   INTEGER CHECK (remaining_seconds IS NULL OR remaining_seconds >= 0),
+    phase_credited_minutes INTEGER NOT NULL DEFAULT 0 CHECK (phase_credited_minutes >= 0),
     participants        TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(participants)),
     version             INTEGER NOT NULL DEFAULT 1,
     created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),

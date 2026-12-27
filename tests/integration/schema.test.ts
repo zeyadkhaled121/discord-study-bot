@@ -45,6 +45,13 @@ describe('Database schema & constraints', () => {
     ).rejects.toThrow();
   });
 
+  it('stores restore progress metadata on active_pomodoros', async () => {
+    const info = await client.execute('PRAGMA table_info(active_pomodoros);');
+    const columnNames = info.rows.map((r) => String(r.name));
+    expect(columnNames).toContain('remaining_seconds');
+    expect(columnNames).toContain('phase_credited_minutes');
+  });
+
   it('seeds all 16 achievements across 4 pillars and is idempotent', async () => {
     await initSchema(client);
 

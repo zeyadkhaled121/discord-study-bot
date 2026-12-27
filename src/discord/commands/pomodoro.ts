@@ -22,6 +22,7 @@ import { getGuildSettings } from '../../db/repositories/guildRepo.js';
 import {
   createPomodoro,
   findChannelActiveGroupPomodoro,
+  findLatestCancelledPomodoroForUserOrChannel,
   findUserActivePomodoro,
   getPomodoroById,
   joinGroupPomodoro,
@@ -130,7 +131,7 @@ export function formatStopSummaryContent(
   creditedMinutes: number,
   progressions?: ProgressionResult[],
 ): string {
-  if (creditedMinutes < LIMITS.MIN_VALID_SESSION_MIN) {
+  if (creditedMinutes <= 0) {
     return `🛑 Stopped Pomodoro #${pomodoroId}. Ended under 10 minutes (\`0m\` logged).`;
   }
 
@@ -216,6 +217,19 @@ export const pomodoroCommandData = new SlashCommandBuilder()
     sub
       .setName('stop')
       .setDescription('Stop your active Pomodoro or this channel lobby'),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName('restore')
+      .setDescription(
+        'Restore a cancelled Pomodoro and continue from where it stopped',
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName('pomodoro_id')
+          .setDescription('Cancelled Pomodoro ID (defaults to latest)')
+          .setMinValue(1),
+      ),
   )
   .addSubcommand((sub) =>
     sub
@@ -638,7 +652,112 @@ export async function handlePomodoroCommand(
       result.progressions,
     );
 
-    await interaction.editReply({ content });
+    await interaction.editReply({
+      content,
+      components: buildPomodoroActionRows(result.pomodoro),
+    });
+    return;
+  }
+
+  if (subcommand === 'restore') {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    const requestedId = interaction.options.getInteger('pomodoro_id');
+    let target: ActivePomodoroRow | null;
+    if (requestedId !== null) {
+      const found = await getPomodoroById(deps.db, requestedId);
+      target =
+        found && found.guild_id === interaction.guildId ? found : null;
+    } else {
+      target = await findLatestCancelledPomodoroForUserOrChannel(
+        deps.db,
+        interaction.guildId,
+        actor.userId,
+        interaction.channelId,
+      );
+    }
+
+    if (!target) {
+      await interaction.editReply({
+        content: 'No cancelled Pomodoro session found to restore.',
+      });
+      return;
+    }
+
+    if (target.host_user_id !== actor.userId && !isGuildAdmin(interaction)) {
+      await interaction.editReply({
+        content:
+          'Only the session host or a server administrator can restore this Pomodoro.',
+      });
+      return;
+    }
+
+    if (target.status !== 'cancelled') {
+      await interaction.editReply({
+        content:
+          target.status === 'completed' || target.status === 'expired_stale'
+            ? 'This Pomodoro session has already ended.'
+            : 'This Pomodoro session is not cancelled.',
+      });
+      return;
+    }
+
+    const result = await deps.timerManager.restorePomodoro(
+      target.pomodoro_id,
+      nowMs,
+    );
+    if (!result.restored || !result.pomodoro) {
+      const reasonMessages: Record<
+        NonNullable<typeof result.reason>,
+        string
+      > = {
+        not_found: 'This Pomodoro session no longer exists.',
+        not_cancelled: 'This Pomodoro session is not cancelled.',
+        already_in_pomodoro:
+          'Someone in this Pomodoro already has an active session! Stop or finish it first.',
+        channel_group_exists:
+          'There is already an active Group Pomodoro lobby in this channel!',
+        conflict:
+          'Could not restore due to a concurrent update; please try again.',
+      };
+      await interaction.editReply({
+        content: result.reason
+          ? reasonMessages[result.reason]
+          : 'Could not restore this Pomodoro session.',
+      });
+      return;
+    }
+
+    const restored = result.pomodoro;
+    const participantIds =
+      restored.participants.length > 0
+        ? restored.participants
+        : [restored.host_user_id];
+    for (const uid of participantIds) {
+      await closeVcSessionsOnPomodoroAction(
+        deps,
+        uid,
+        nowMs,
+        restored.channel_id,
+      );
+    }
+
+    if (restored.mode === 'group' && restored.message_id) {
+      await deps.notifications.editChannelMessage(
+        restored.channel_id,
+        restored.message_id,
+        {
+          embeds: [buildPomodoroEmbed(restored)],
+          components: buildPomodoroActionRows(restored),
+        },
+      );
+    }
+
+    await interaction.editReply({
+      content: `▶️ Restored Pomodoro #${restored.pomodoro_id} — continuing Cycle **${restored.cycle_number}/${restored.total_cycles}** from where it stopped.`,
+      embeds: [buildPomodoroEmbed(restored)],
+      components: buildPomodoroActionRows(restored),
+    });
     return;
   }
 

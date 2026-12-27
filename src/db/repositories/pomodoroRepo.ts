@@ -46,6 +46,11 @@ function mapPomodoroRow(row: Record<string, unknown>): ActivePomodoroRow {
     ends_at: String(row.ends_at),
     remaining_seconds:
       row.remaining_seconds === null ? null : Number(row.remaining_seconds),
+    phase_credited_minutes:
+      row.phase_credited_minutes === undefined ||
+      row.phase_credited_minutes === null
+        ? 0
+        : Number(row.phase_credited_minutes),
     participants: parseParticipants(row.participants),
     version: Number(row.version),
     created_at: String(row.created_at),
@@ -120,6 +125,32 @@ export async function findChannelActiveGroupPomodoro(
             WHERE channel_id = ? AND mode = 'group' AND status IN ('running', 'paused')
             LIMIT 1`,
       args: [channelId],
+    });
+    if (res.rows.length === 0) {
+      return null;
+    }
+    return mapPomodoroRow(res.rows[0] as Record<string, unknown>);
+  });
+}
+
+export async function findLatestCancelledPomodoroForUserOrChannel(
+  exec: SqlExecutor,
+  guildId: string,
+  userId: string,
+  channelId: string,
+): Promise<ActivePomodoroRow | null> {
+  return withExecRetry(exec, async () => {
+    const res = await exec.execute({
+      sql: `SELECT * FROM active_pomodoros
+            WHERE guild_id = ?
+              AND status = 'cancelled'
+              AND (
+                host_user_id = ?
+                OR (mode = 'group' AND channel_id = ?)
+              )
+            ORDER BY updated_at DESC, pomodoro_id DESC
+            LIMIT 1`,
+      args: [guildId, userId, channelId],
     });
     if (res.rows.length === 0) {
       return null;
@@ -586,6 +617,211 @@ export async function transitionStatusAtomic(
   });
 }
 
+export async function cancelPomodoroAtomic(
+  exec: SqlExecutor,
+  pomodoroId: number,
+  expectedVersion: number,
+  remainingSeconds: number,
+  phaseCreditedMinutes: number,
+  nowMs: number,
+): Promise<ActivePomodoroRow | null> {
+  return withExecRetry(exec, async () => {
+    const nowIso = new Date(nowMs).toISOString();
+    const res = await exec.execute({
+      sql: `UPDATE active_pomodoros
+            SET status = 'cancelled',
+                remaining_seconds = ?,
+                phase_credited_minutes = ?,
+                version = version + 1,
+                updated_at = ?
+            WHERE pomodoro_id = ?
+              AND status IN ('running', 'paused')
+              AND version = ?
+            RETURNING *`,
+      args: [
+        Math.max(0, Math.floor(remainingSeconds)),
+        Math.max(0, Math.floor(phaseCreditedMinutes)),
+        nowIso,
+        pomodoroId,
+        expectedVersion,
+      ],
+    });
+
+    if (res.rows.length === 0) {
+      return null;
+    }
+    return mapPomodoroRow(res.rows[0] as Record<string, unknown>);
+  });
+}
+
+export type RestorePomodoroReason =
+  | 'not_found'
+  | 'not_cancelled'
+  | 'already_in_pomodoro'
+  | 'channel_group_exists'
+  | 'conflict';
+
+export type RestorePomodoroOutcome =
+  | { ok: true; pomodoro: ActivePomodoroRow }
+  | { ok: false; reason: RestorePomodoroReason };
+
+function getPhaseDurationSeconds(pomodoro: ActivePomodoroRow): number {
+  if (pomodoro.phase === 'work') {
+    return pomodoro.work_minutes * 60;
+  }
+  if (pomodoro.phase === 'short_break') {
+    return pomodoro.short_break_minutes * 60;
+  }
+  return pomodoro.long_break_minutes * 60;
+}
+
+function resolveRestoredRemainingSeconds(
+  pomodoro: ActivePomodoroRow,
+): number {
+  const maxSeconds = getPhaseDurationSeconds(pomodoro);
+  if (
+    pomodoro.remaining_seconds !== null &&
+    Number.isFinite(pomodoro.remaining_seconds)
+  ) {
+    return Math.max(
+      0,
+      Math.min(maxSeconds, Math.floor(pomodoro.remaining_seconds)),
+    );
+  }
+
+  // Backward compatibility for rows cancelled before remaining_seconds was
+  // persisted: transitionStatusAtomic stamps updated_at at cancellation time.
+  const endsAtMs = Date.parse(pomodoro.ends_at);
+  const cancelledAtMs = Date.parse(pomodoro.updated_at);
+  if (Number.isFinite(endsAtMs) && Number.isFinite(cancelledAtMs)) {
+    const derived = Math.max(
+      0,
+      Math.min(maxSeconds, Math.ceil((endsAtMs - cancelledAtMs) / 1000)),
+    );
+    return derived;
+  }
+  return maxSeconds;
+}
+
+function isUniqueConstraintFailure(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const msg =
+    'message' in err && typeof (err as { message?: unknown }).message === 'string'
+      ? (err as { message: string }).message
+      : String(err);
+  return /UNIQUE constraint failed/i.test(msg) || /SQLITE_CONSTRAINT/i.test(msg);
+}
+
+function uniqueConflictReason(err: unknown): RestorePomodoroReason {
+  const msg =
+    err && typeof err === 'object' && 'message' in err
+      ? String((err as { message?: unknown }).message)
+      : String(err);
+  return /uq_active_group_pomo_per_channel/i.test(msg)
+    ? 'channel_group_exists'
+    : 'already_in_pomodoro';
+}
+
+export async function restoreCancelledPomodoro(
+  client: Client,
+  pomodoroId: number,
+  nowMs: number,
+): Promise<RestorePomodoroOutcome> {
+  try {
+    return await withDbRetry(async () => {
+      const tx = await client.transaction('write');
+      let committed = false;
+      try {
+        const current = await getPomodoroById(tx, pomodoroId);
+        if (!current) {
+          await tx.rollback();
+          return { ok: false as const, reason: 'not_found' as const };
+        }
+        if (current.status !== 'cancelled') {
+          await tx.rollback();
+          return { ok: false as const, reason: 'not_cancelled' as const };
+        }
+
+        if (current.mode === 'group') {
+          const existingGroup = await findChannelActiveGroupPomodoro(
+            tx,
+            current.channel_id,
+          );
+          if (existingGroup) {
+            await tx.rollback();
+            return {
+              ok: false as const,
+              reason: 'channel_group_exists' as const,
+            };
+          }
+        }
+
+        const participantIds =
+          current.participants.length > 0
+            ? current.participants
+            : [current.host_user_id];
+        const checked = new Set<string>();
+        for (const uid of [...participantIds, current.host_user_id]) {
+          if (checked.has(uid)) {
+            continue;
+          }
+          checked.add(uid);
+          const active = await findUserActivePomodoro(tx, uid);
+          if (active && active.pomodoro_id !== current.pomodoro_id) {
+            await tx.rollback();
+            return {
+              ok: false as const,
+              reason: 'already_in_pomodoro' as const,
+            };
+          }
+        }
+
+        const remainingSeconds = resolveRestoredRemainingSeconds(current);
+        const nowIso = new Date(nowMs).toISOString();
+        const newEndsAt = new Date(
+          nowMs + remainingSeconds * 1000,
+        ).toISOString();
+
+        const res = await tx.execute({
+          sql: `UPDATE active_pomodoros
+                SET status = 'running',
+                    ends_at = ?,
+                    remaining_seconds = NULL,
+                    version = version + 1,
+                    updated_at = ?
+                WHERE pomodoro_id = ?
+                  AND status = 'cancelled'
+                  AND version = ?
+                RETURNING *`,
+          args: [newEndsAt, nowIso, pomodoroId, current.version],
+        });
+        if (res.rows.length === 0) {
+          await tx.rollback();
+          return { ok: false as const, reason: 'conflict' as const };
+        }
+
+        await tx.commit();
+        committed = true;
+        return {
+          ok: true as const,
+          pomodoro: mapPomodoroRow(res.rows[0] as Record<string, unknown>),
+        };
+      } finally {
+        if (!committed && !tx.closed) {
+          await tx.rollback().catch(() => {});
+        }
+      }
+    });
+  } catch (err) {
+    if (isUniqueConstraintFailure(err)) {
+      return { ok: false, reason: uniqueConflictReason(err) };
+    }
+    throw err;
+  }
+}
+
 export async function advancePhaseAtomic(
   exec: SqlExecutor,
   pomodoroId: number,
@@ -605,6 +841,7 @@ export async function advancePhaseAtomic(
                 started_at = ?,
                 ends_at = ?,
                 remaining_seconds = NULL,
+                phase_credited_minutes = 0,
                 version = version + 1,
                 updated_at = ?
             WHERE pomodoro_id = ?

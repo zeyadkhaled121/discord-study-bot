@@ -8,9 +8,12 @@ import { withDbRetry } from '../db/client.js';
 import { getGuildSettings } from '../db/repositories/guildRepo.js';
 import {
   advancePhaseAtomic,
+  cancelPomodoroAtomic,
   getPomodoroById,
   listRunningPomodoros,
+  restoreCancelledPomodoro,
   transitionStatusAtomic,
+  type RestorePomodoroReason,
 } from '../db/repositories/pomodoroRepo.js';
 import { recordCompletedSessionIdempotent } from '../db/repositories/sessionRepo.js';
 import type {
@@ -58,6 +61,12 @@ export interface StopPomodoroResult {
   pomodoro?: ActivePomodoroRow;
   creditedMinutes: number;
   progressions?: ProgressionResult[];
+}
+
+export interface RestorePomodoroResult {
+  restored: boolean;
+  pomodoro?: ActivePomodoroRow;
+  reason?: RestorePomodoroReason;
 }
 
 export interface TimerManagerDeps {
@@ -216,8 +225,11 @@ export class TimerManager {
     endedAtIso: string,
     localDateRefMs: number,
     isFullCycle: boolean,
+    creditedMinutesBefore = 0,
   ): Promise<ProgressionResult[]> {
-    if (creditedMinutes < LIMITS.MIN_VALID_SESSION_MIN) {
+    const minRequired =
+      creditedMinutesBefore > 0 ? 1 : LIMITS.MIN_VALID_SESSION_MIN;
+    if (creditedMinutes < minRequired) {
       return [];
     }
 
@@ -228,11 +240,13 @@ export class TimerManager {
     const isCoworking =
       participantIds.length >= 2 &&
       creditedMinutes >= LIMITS.COWORKING_MIN_BLOCK_MIN;
+    const keySuffix =
+      creditedMinutesBefore > 0 ? `:r${creditedMinutesBefore}` : '';
 
     if (this.progression) {
       const results: ProgressionResult[] = [];
       for (const uid of participantIds) {
-        const idempotencyKey = `pomo:${pomodoro.pomodoro_id}:c${pomodoro.cycle_number}:${uid}`;
+        const idempotencyKey = `pomo:${pomodoro.pomodoro_id}:c${pomodoro.cycle_number}:${uid}${keySuffix}`;
         const prog = await this.progression.recordSessionProgression(tx, {
           kind: 'pomodoro',
           userId: uid,
@@ -247,6 +261,7 @@ export class TimerManager {
           localDateRefMs,
           durationMinutes: creditedMinutes,
           idempotencyKey,
+          allowShortSession: creditedMinutesBefore > 0,
         });
         if (prog) {
           results.push(prog);
@@ -260,7 +275,7 @@ export class TimerManager {
       const user = await getUser(tx, uid);
       const tz = user?.timezone ?? 'UTC';
       const localDate = computeLocalDate(localDateRefMs, tz);
-      const idempotencyKey = `pomo:${pomodoro.pomodoro_id}:c${pomodoro.cycle_number}:${uid}`;
+      const idempotencyKey = `pomo:${pomodoro.pomodoro_id}:c${pomodoro.cycle_number}:${uid}${keySuffix}`;
 
       const { inserted } = await recordCompletedSessionIdempotent(tx, {
         userId: uid,
@@ -724,13 +739,19 @@ export class TimerManager {
           if (!advanced) {
             return null;
           }
+          const alreadyCredited = current.phase_credited_minutes;
+          const remainingMinutes = Math.max(
+            0,
+            current.work_minutes - alreadyCredited,
+          );
           const progressions = await this.creditParticipantsIdempotent(
             tx,
             current,
-            current.work_minutes,
+            remainingMinutes,
             nowIso,
             nowMs,
             true,
+            alreadyCredited,
           );
           return { updated: advanced, progressions };
         });
@@ -791,13 +812,19 @@ export class TimerManager {
           if (!completed) {
             return null;
           }
+          const alreadyCredited = current.phase_credited_minutes;
+          const remainingMinutes = Math.max(
+            0,
+            current.work_minutes - alreadyCredited,
+          );
           const progressions = await this.creditParticipantsIdempotent(
             tx,
             current,
-            current.work_minutes,
+            remainingMinutes,
             nowIso,
             nowMs,
             true,
+            alreadyCredited,
           );
           return { updated: completed, progressions };
         });
@@ -919,48 +946,59 @@ export class TimerManager {
           return { stopped: false, creditedMinutes: 0 };
         }
 
-        const stoppedRow = await transitionStatusAtomic(
+        const remainingSec =
+          before.status === 'paused'
+            ? (before.remaining_seconds ?? 0)
+            : Math.max(
+                0,
+                Math.ceil((Date.parse(before.ends_at) - nowMs) / 1000),
+              );
+        const alreadyCredited = before.phase_credited_minutes;
+        let creditedMinutes = 0;
+        if (before.phase === 'work') {
+          const elapsedMin = Math.max(
+            0,
+            Math.min(
+              before.work_minutes,
+              Math.floor((before.work_minutes * 60 - remainingSec) / 60),
+            ),
+          );
+          const newlyElapsed = Math.max(0, elapsedMin - alreadyCredited);
+          const minRequired =
+            alreadyCredited > 0 ? 1 : LIMITS.MIN_VALID_SESSION_MIN;
+          creditedMinutes =
+            newlyElapsed >= minRequired
+              ? Math.min(
+                  newlyElapsed,
+                  Math.max(0, before.work_minutes - alreadyCredited),
+                )
+              : 0;
+        }
+
+        const stoppedRow = await cancelPomodoroAtomic(
           tx,
           pomodoroId,
-          ['running', 'paused'],
-          'cancelled',
           before.version,
+          remainingSec,
+          alreadyCredited + creditedMinutes,
+          nowMs,
         );
         if (!stoppedRow) {
           return { stopped: false, creditedMinutes: 0 };
         }
 
-        let creditedMinutes = 0;
         let progressions: ProgressionResult[] = [];
-        if (before.phase === 'work') {
-          const remainingSec =
-            before.status === 'paused'
-              ? (before.remaining_seconds ?? 0)
-              : Math.max(
-                  0,
-                  Math.ceil((Date.parse(before.ends_at) - nowMs) / 1000),
-                );
-
-          const elapsedMin = Math.max(
-            0,
-            Math.floor((before.work_minutes * 60 - remainingSec) / 60),
+        if (creditedMinutes > 0) {
+          const nowIso = new Date(nowMs).toISOString();
+          progressions = await this.creditParticipantsIdempotent(
+            tx,
+            before,
+            creditedMinutes,
+            nowIso,
+            nowMs,
+            false,
+            alreadyCredited,
           );
-          creditedMinutes =
-            elapsedMin >= LIMITS.MIN_VALID_SESSION_MIN
-              ? Math.min(elapsedMin, before.work_minutes)
-              : 0;
-
-          if (creditedMinutes >= LIMITS.MIN_VALID_SESSION_MIN) {
-            const nowIso = new Date(nowMs).toISOString();
-            progressions = await this.creditParticipantsIdempotent(
-              tx,
-              before,
-              creditedMinutes,
-              nowIso,
-              nowMs,
-              false,
-            );
-          }
         }
 
         return {
@@ -984,6 +1022,23 @@ export class TimerManager {
     }
 
     return result;
+  }
+
+  async restorePomodoro(
+    pomodoroId: number,
+    nowMs: number = this.clock.now(),
+  ): Promise<RestorePomodoroResult> {
+    const outcome = await restoreCancelledPomodoro(
+      this.client,
+      pomodoroId,
+      nowMs,
+    );
+    if (!outcome.ok) {
+      return { restored: false, reason: outcome.reason };
+    }
+
+    this.registerTimer(outcome.pomodoro);
+    return { restored: true, pomodoro: outcome.pomodoro };
   }
 }
 

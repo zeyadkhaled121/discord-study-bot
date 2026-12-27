@@ -119,6 +119,11 @@ export function buildPomodoroEmbed(
       : 'Running';
   } else if (pomodoro.status === 'paused') {
     timingValue = `Paused (${formatRemainingSeconds(pomodoro.remaining_seconds ?? 0)} remaining)`;
+  } else if (
+    pomodoro.status === 'cancelled' &&
+    pomodoro.remaining_seconds !== null
+  ) {
+    timingValue = `Cancelled (${formatRemainingSeconds(pomodoro.remaining_seconds)} remaining)`;
   } else {
     timingValue = statusLabel;
   }
@@ -161,6 +166,14 @@ export function buildPomodoroEmbed(
 export function buildPomodoroActionRows(
   pomodoro: ActivePomodoroRow,
 ): ActionRowBuilder<ButtonBuilder>[] {
+  if (pomodoro.status === 'cancelled') {
+    const restoreBtn = new ButtonBuilder()
+      .setCustomId(`pomo:restore:${pomodoro.pomodoro_id}`)
+      .setLabel('Resume Cycle')
+      .setStyle(ButtonStyle.Success);
+    return [new ActionRowBuilder<ButtonBuilder>().addComponents(restoreBtn)];
+  }
+
   if (isTerminalStatus(pomodoro.status)) {
     return [];
   }

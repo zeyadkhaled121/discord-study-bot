@@ -468,6 +468,99 @@ describe('TimerManager integration', () => {
     tm.stop();
   });
 
+  it('restores a cancelled Pomodoro at the saved phase, cycle, and remaining time, and blocks conflicts', async () => {
+    const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    const fake = createFakeClock(startMs);
+    const { notifications } = createMockNotifications();
+    const tm = createTimerManager({
+      client,
+      notifications,
+      clock: fake.clock,
+    });
+
+    const created = await createPomodoro(client, {
+      guildId: 'g1',
+      channelId: 'c1',
+      hostUserId: 'u-restore',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 2,
+      nowMs: startMs,
+    });
+    if (!created.ok) throw new Error('failed create');
+    tm.registerTimer(created.pomodoro);
+
+    // Complete cycle 1 work -> short_break (5m)
+    fake.advanceBy(25 * 60_000);
+    await tm.onWake();
+    let state = await getPomodoroById(client, created.pomodoro.pomodoro_id);
+    expect(state?.phase).toBe('short_break');
+    expect(state?.cycle_number).toBe(1);
+
+    // Cancel 2m into the break -> remaining 3m is saved
+    fake.advanceBy(2 * 60_000);
+    const stopped = await tm.stopPomodoro(
+      created.pomodoro.pomodoro_id,
+      fake.getNow(),
+    );
+    expect(stopped.stopped).toBe(true);
+    expect(stopped.pomodoro?.status).toBe('cancelled');
+    expect(stopped.pomodoro?.phase).toBe('short_break');
+    expect(stopped.pomodoro?.cycle_number).toBe(1);
+    expect(stopped.pomodoro?.remaining_seconds).toBe(3 * 60);
+    expect(tm.getActiveCount()).toBe(0);
+
+    // A new active solo session for the same user blocks restore
+    const other = await createPomodoro(client, {
+      guildId: 'g1',
+      channelId: 'c1',
+      hostUserId: 'u-restore',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 1,
+      nowMs: fake.getNow(),
+    });
+    if (!other.ok) throw new Error('failed other');
+    const blocked = await tm.restorePomodoro(
+      created.pomodoro.pomodoro_id,
+      fake.getNow(),
+    );
+    expect(blocked).toEqual({ restored: false, reason: 'already_in_pomodoro' });
+
+    // Remove the conflicting session, wait 10m, then restore the cancelled one
+    await tm.stopPomodoro(other.pomodoro.pomodoro_id, fake.getNow());
+    fake.advanceBy(10 * 60_000);
+    const restoreAt = fake.getNow();
+    const restored = await tm.restorePomodoro(
+      created.pomodoro.pomodoro_id,
+      restoreAt,
+    );
+    expect(restored.restored).toBe(true);
+    expect(restored.pomodoro?.status).toBe('running');
+    expect(restored.pomodoro?.phase).toBe('short_break');
+    expect(restored.pomodoro?.cycle_number).toBe(1);
+    expect(restored.pomodoro?.remaining_seconds).toBeNull();
+    expect(restored.pomodoro?.ends_at).toBe(
+      new Date(restoreAt + 3 * 60_000).toISOString(),
+    );
+    expect(tm.getActiveCount()).toBe(1);
+
+    // Finishing the restored 3m break advances to cycle 2 work
+    fake.advanceBy(3 * 60_000);
+    await tm.onWake();
+    state = await getPomodoroById(client, created.pomodoro.pomodoro_id);
+    expect(state?.phase).toBe('work');
+    expect(state?.cycle_number).toBe(2);
+    expect(state?.status).toBe('running');
+    expect(state?.phase_credited_minutes).toBe(0);
+
+    tm.stop();
+  });
+
   it('progresses full multi-cycle group state machine (work -> short_break -> work -> long_break -> completed)', async () => {
     const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
     const fake = createFakeClock(startMs);

@@ -59,9 +59,10 @@ export async function handlePomodoroButton(
 
   const actor = extractActorNames(interaction);
   const nowMs = deps.now ? deps.now() : Date.now();
+  const isRestoreAction = action === 'restore' || action === 'resume';
 
   const rl = deps.rateLimiter.consume(
-    'pomo_button',
+    isRestoreAction ? 'pomo_restore' : 'pomo_button',
     actor.userId,
     RATE_LIMITS.POMO_BUTTON,
   );
@@ -246,6 +247,87 @@ export async function handlePomodoroButton(
           embeds: [buildPomodoroEmbed(updated)],
           components: buildPomodoroActionRows(updated),
         }),
+      );
+    }
+    return;
+  }
+
+  if (isRestoreAction) {
+    if (current.host_user_id !== actor.userId && !isGuildAdmin(interaction)) {
+      await interaction.reply({
+        content:
+          'Only the session host or a server administrator can restore this Pomodoro.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (current.status !== 'cancelled') {
+      await interaction.reply({
+        content:
+          current.status === 'completed' || current.status === 'expired_stale'
+            ? 'This Pomodoro session has already ended.'
+            : 'This Pomodoro session is already active.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const result = await deps.timerManager.restorePomodoro(pomodoroId, nowMs);
+    if (!result.restored || !result.pomodoro) {
+      const messages: Record<
+        NonNullable<typeof result.reason>,
+        string
+      > = {
+        not_found: 'This Pomodoro session no longer exists.',
+        not_cancelled: 'This Pomodoro session is not cancelled.',
+        already_in_pomodoro:
+          'Someone in this Pomodoro already has an active session! Stop or finish it first.',
+        channel_group_exists:
+          'There is already an active Group Pomodoro lobby in this channel!',
+        conflict: 'Could not restore due to a concurrent update; please click Resume Cycle again.',
+      };
+      await interaction.reply({
+        content: result.reason
+          ? messages[result.reason]
+          : 'Could not restore this Pomodoro session.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const restored = result.pomodoro;
+    const participantIds =
+      restored.participants.length > 0
+        ? restored.participants
+        : [restored.host_user_id];
+    for (const uid of participantIds) {
+      await closeVcSessionsOnPomodoroAction(
+        deps,
+        uid,
+        nowMs,
+        restored.channel_id,
+      );
+    }
+
+    if (restored.mode === 'solo') {
+      await interaction.update({
+        embeds: [buildPomodoroEmbed(restored)],
+        components: buildPomodoroActionRows(restored),
+      });
+      return;
+    }
+
+    await interaction.deferUpdate();
+    const messageId = restored.message_id ?? interaction.message?.id;
+    if (messageId) {
+      await deps.notifications.editChannelMessage(
+        restored.channel_id,
+        messageId,
+        {
+          embeds: [buildPomodoroEmbed(restored)],
+          components: buildPomodoroActionRows(restored),
+        },
       );
     }
     return;

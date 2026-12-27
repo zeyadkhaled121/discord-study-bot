@@ -516,6 +516,66 @@ describe('Discord Slash Commands Integration', () => {
       );
     });
 
+    it('supports /pomodoro restore after stop, preserving the cycle and remaining time', async () => {
+      const start = createMockChatInteraction({
+        commandName: 'pomodoro',
+        subcommand: 'start',
+        channelId: 'ch-1',
+        userId: 'host-restore',
+        strings: { mode: 'solo', preset: '25_5' },
+      });
+      await handleChatInputCommand(start.interaction, deps);
+      expect(deps.timerManager.getActiveCount()).toBe(1);
+
+      // Stop after 10m -> stop response includes Resume Cycle button
+      nowMs += 10 * 60_000;
+      const stop = createMockChatInteraction({
+        commandName: 'pomodoro',
+        subcommand: 'stop',
+        channelId: 'ch-1',
+        userId: 'host-restore',
+      });
+      await handleChatInputCommand(stop.interaction, deps);
+      const stopEdit = stop.edits[0] as {
+        content: string;
+        components: Array<{
+          toJSON: () => {
+            components: Array<{ custom_id: string }>;
+          };
+        }>;
+      };
+      expect(stopEdit.content).toContain('10m');
+      expect(
+        stopEdit.components[0].toJSON().components[0].custom_id,
+      ).toBe('pomo:restore:1');
+
+      const cancelled = await getPomodoroById(db, 1);
+      expect(cancelled?.status).toBe('cancelled');
+      expect(cancelled?.remaining_seconds).toBe(15 * 60);
+
+      // Restore 20m later via slash command
+      nowMs += 20 * 60_000;
+      const restore = createMockChatInteraction({
+        commandName: 'pomodoro',
+        subcommand: 'restore',
+        channelId: 'ch-1',
+        userId: 'host-restore',
+      });
+      await handleChatInputCommand(restore.interaction, deps);
+      expect((restore.edits[0] as { content: string }).content).toContain(
+        'Restored Pomodoro #1',
+      );
+      const restored = await getPomodoroById(db, 1);
+      expect(restored?.status).toBe('running');
+      expect(restored?.phase).toBe('work');
+      expect(restored?.cycle_number).toBe(1);
+      expect(restored?.remaining_seconds).toBeNull();
+      expect(restored?.ends_at).toBe(
+        new Date(nowMs + 15 * 60_000).toISOString(),
+      );
+      expect(deps.timerManager.getActiveCount()).toBe(1);
+    });
+
     it('rejects /pomodoro join with an explicit pomodoro_id from another guild and leaves participants unchanged', async () => {
       const created = await createPomodoro(db, {
         guildId: 'guild-other',

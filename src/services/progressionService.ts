@@ -74,6 +74,7 @@ export type RecordSessionProgressionInput =
       durationMinutes: number;
       idempotencyKey: string;
       xpPerMinute?: number;
+      allowShortSession?: boolean;
       username?: string;
       displayName?: string;
     }
@@ -225,7 +226,11 @@ export async function recordSessionProgression(
   }
 
   // Pomodoro (or manual) idempotent completed session
-  if (durationMinutes < LIMITS.MIN_VALID_SESSION_MIN) {
+  if (
+    durationMinutes <= 0 ||
+    (durationMinutes < LIMITS.MIN_VALID_SESSION_MIN &&
+      !input.allowShortSession)
+  ) {
     return null;
   }
 

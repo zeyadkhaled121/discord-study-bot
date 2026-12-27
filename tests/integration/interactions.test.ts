@@ -325,17 +325,149 @@ describe('Discord Component & Event Interactions Integration', () => {
       );
       expect(deps.timerManager.getActiveCount()).toBe(1);
 
-      // Stop under 10m -> 0m credited, components cleared via interaction.update
+      // Stop under 10m -> 0m credited, cancelled embed offers Resume Cycle
       nowMs += 5 * 60_000;
       const stopBtn = createMockButton({
         customId: `pomo:stop:${created.pomodoro.pomodoro_id}`,
         userId: 'host-1',
       });
       await handleInteractionCreate(stopBtn.interaction, deps);
-      expect(stopBtn.updateMock).toHaveBeenCalledWith(
-        expect.objectContaining({ components: [] }),
+      const stopPayload = stopBtn.updates[0] as {
+        components: Array<{
+          toJSON: () => {
+            components: Array<{ custom_id: string; label: string }>;
+          };
+        }>;
+      };
+      expect(
+        stopPayload.components[0].toJSON().components[0].custom_id,
+      ).toBe(`pomo:restore:${created.pomodoro.pomodoro_id}`);
+      expect(stopPayload.components[0].toJSON().components[0].label).toBe(
+        'Resume Cycle',
       );
       expect(editChannelMessage).not.toHaveBeenCalled();
+    });
+
+    it('cancels from where it stopped and restores the exact cycle, phase, remaining time, and credit', async () => {
+      const created = await createPomodoro(db, {
+        guildId: 'guild-1',
+        channelId: 'ch-1',
+        hostUserId: 'host-1',
+        mode: 'solo',
+        workMinutes: 25,
+        shortBreakMinutes: 5,
+        longBreakMinutes: 15,
+        totalCycles: 2,
+        nowMs,
+      });
+      if (!created.ok) throw new Error('expected created');
+      deps.timerManager.registerTimer(created.pomodoro);
+
+      // Work 10m, then Stop -> cancellation preserves 15m remaining + logs 10m
+      nowMs += 10 * 60_000;
+      const stopBtn = createMockButton({
+        customId: `pomo:stop:${created.pomodoro.pomodoro_id}`,
+        userId: 'host-1',
+      });
+      await handleInteractionCreate(stopBtn.interaction, deps);
+      let row = await getPomodoroById(db, created.pomodoro.pomodoro_id);
+      expect(row?.status).toBe('cancelled');
+      expect(row?.phase).toBe('work');
+      expect(row?.cycle_number).toBe(1);
+      expect(row?.remaining_seconds).toBe(15 * 60);
+      expect(deps.timerManager.getActiveCount()).toBe(0);
+
+      // Wait 30m before restoring -> timer resumes with the saved 15m remaining
+      nowMs += 30 * 60_000;
+      const restoreBtn = createMockButton({
+        customId: `pomo:restore:${created.pomodoro.pomodoro_id}`,
+        userId: 'host-1',
+      });
+      await handleInteractionCreate(restoreBtn.interaction, deps);
+      row = await getPomodoroById(db, created.pomodoro.pomodoro_id);
+      expect(row?.status).toBe('running');
+      expect(row?.phase).toBe('work');
+      expect(row?.cycle_number).toBe(1);
+      expect(row?.remaining_seconds).toBeNull();
+      expect(row?.ends_at).toBe(new Date(nowMs + 15 * 60_000).toISOString());
+      expect(deps.timerManager.getActiveCount()).toBe(1);
+      expect(restoreBtn.updateMock).toHaveBeenCalledTimes(1);
+
+      // Finishing the remaining 15m credits the rest of the cycle (10m + 15m = 25m)
+      nowMs += 15 * 60_000;
+      await deps.timerManager.onWake();
+      expect(
+        (await getPomodoroById(db, created.pomodoro.pomodoro_id))?.phase,
+      ).toBe('short_break');
+      const userRes = await db.execute(
+        "SELECT total_focus_minutes, total_sessions FROM users WHERE user_id = 'host-1'",
+      );
+      expect(Number(userRes.rows[0].total_focus_minutes)).toBe(25);
+      expect(Number(userRes.rows[0].total_sessions)).toBe(2);
+    });
+
+    it('enforces host/admin auth on restore and restores group lobbies in place', async () => {
+      const created = await createPomodoro(db, {
+        guildId: 'guild-1',
+        channelId: 'ch-1',
+        hostUserId: 'host-1',
+        mode: 'group',
+        workMinutes: 25,
+        shortBreakMinutes: 5,
+        longBreakMinutes: 15,
+        totalCycles: 4,
+        nowMs,
+      });
+      if (!created.ok) throw new Error('expected created');
+      await setPomodoroMessageId(db, created.pomodoro.pomodoro_id, 'msg-grp-restore');
+      deps.timerManager.registerTimer(created.pomodoro);
+
+      nowMs += 10 * 60_000;
+      const stopBtn = createMockButton({
+        customId: `pomo:stop:${created.pomodoro.pomodoro_id}`,
+        userId: 'host-1',
+      });
+      await handleInteractionCreate(stopBtn.interaction, deps);
+      expect(
+        (await getPomodoroById(db, created.pomodoro.pomodoro_id))?.status,
+      ).toBe('cancelled');
+
+      // Non-host non-admin cannot restore
+      const unauthRestore = createMockButton({
+        customId: `pomo:restore:${created.pomodoro.pomodoro_id}`,
+        userId: 'peer-1',
+      });
+      await handleInteractionCreate(unauthRestore.interaction, deps);
+      expect(unauthRestore.replyMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          content: expect.stringContaining('host or a server administrator'),
+        }),
+      );
+      expect(
+        (await getPomodoroById(db, created.pomodoro.pomodoro_id))?.status,
+      ).toBe('cancelled');
+
+      // Admin can restore and lobby message is edited back to running
+      nowMs += 5 * 60_000;
+      const adminRestore = createMockButton({
+        customId: `pomo:restore:${created.pomodoro.pomodoro_id}`,
+        userId: 'admin-1',
+        admin: true,
+      });
+      await handleInteractionCreate(adminRestore.interaction, deps);
+      expect(adminRestore.deferUpdateMock).toHaveBeenCalledTimes(1);
+      expect(editChannelMessage).toHaveBeenLastCalledWith(
+        'ch-1',
+        'msg-grp-restore',
+        expect.objectContaining({
+          components: expect.any(Array),
+        }),
+      );
+      const restored = await getPomodoroById(db, created.pomodoro.pomodoro_id);
+      expect(restored?.status).toBe('running');
+      expect(restored?.remaining_seconds).toBeNull();
+      expect(restored?.ends_at).toBe(new Date(nowMs + 15 * 60_000).toISOString());
+      expect(deps.timerManager.getActiveCount()).toBe(1);
     });
 
     it('handles group Join, Leave (host rejected), Pause/Stop host/admin auth, and 1.5s debounced embed edit', async () => {
@@ -414,7 +546,7 @@ describe('Discord Component & Event Interactions Integration', () => {
         }),
       );
 
-      // Advance 15 minutes; admin stops group Pomodoro -> credits 15m with xp_earned=0 & clears buttons
+      // Advance 15 minutes; admin stops group Pomodoro -> credits 15m with xp_earned=0 & offers Resume Cycle
       nowMs += 15 * 60_000;
       const adminStop = createMockButton({
         customId: `pomo:stop:${created.pomodoro.pomodoro_id}`,
@@ -423,11 +555,12 @@ describe('Discord Component & Event Interactions Integration', () => {
       });
       await handleInteractionCreate(adminStop.interaction, deps);
       expect(adminStop.deferUpdateMock).toHaveBeenCalledTimes(1);
-      expect(editChannelMessage).toHaveBeenLastCalledWith(
-        'ch-1',
-        'msg-grp-1',
-        expect.objectContaining({ components: [] }),
-      );
+      const lastEdit = editChannelMessage.mock.calls.at(-1);
+      expect(lastEdit?.[0]).toBe('ch-1');
+      expect(lastEdit?.[1]).toBe('msg-grp-1');
+      expect(
+        JSON.stringify(lastEdit?.[2]?.components ?? []),
+      ).toContain(`pomo:restore:${created.pomodoro.pomodoro_id}`);
 
       const sessions = await db.execute(
         'SELECT user_id, duration_minutes, xp_earned FROM study_sessions ORDER BY user_id ASC',
