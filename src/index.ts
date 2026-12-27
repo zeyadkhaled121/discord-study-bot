@@ -9,6 +9,7 @@ import {
 } from './db/client.js';
 import { createDiscordClient } from './discord/client.js';
 import type { BotDeps } from './discord/commands/index.js';
+import { deployCommands } from './discord/deployCommands.js';
 import { buildPomodoroActionRows, buildPomodoroEmbed } from './discord/embeds.js';
 import { handleInteractionCreate } from './discord/events/interactionCreate.js';
 import {
@@ -162,6 +163,15 @@ async function main(): Promise<void> {
     void handleReadyEvent(readyClient, {
       timerManager,
       vcTracker,
+      syncCommands: () =>
+        deployCommands(
+          {
+            DISCORD_TOKEN: env.DISCORD_TOKEN,
+            DISCORD_CLIENT_ID: env.DISCORD_CLIENT_ID,
+            DISCORD_GUILD_ID: env.DISCORD_GUILD_ID,
+          },
+          discordClient.rest,
+        ),
       logger,
       onGatewayReady: markGatewayReady,
     })

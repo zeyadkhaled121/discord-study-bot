@@ -7,6 +7,7 @@ import { mapDiscordVoiceState } from './voiceStateUpdate.js';
 export interface ReadyEventDeps {
   timerManager: TimerManager;
   vcTracker: VcTracker;
+  syncCommands?: () => Promise<{ scope: 'guild' | 'global'; count: number }>;
   logger?: AppLogger;
   onGatewayReady?: () => void;
 }
@@ -55,6 +56,24 @@ export async function handleReadyEvent(
           err: err instanceof Error ? err.message : String(err),
         },
         'Failed VC reconciliation for cached guild on ready',
+      );
+    }
+  }
+
+  if (deps.syncCommands) {
+    try {
+      const deployed = await deps.syncCommands();
+      deps.logger?.info(
+        { event: 'deploy_commands', ...deployed },
+        'Synced Discord slash commands on startup',
+      );
+    } catch (err) {
+      deps.logger?.error(
+        {
+          event: 'deploy_commands',
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'Failed to sync Discord slash commands on startup',
       );
     }
   }

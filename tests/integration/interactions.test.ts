@@ -639,6 +639,25 @@ describe('Discord Component & Event Interactions Integration', () => {
       expect(rehydrateSpy).toHaveBeenCalledTimes(1);
       expect(reconcileSpy).toHaveBeenCalledTimes(1);
       expect(callOrder).toEqual(['rehydrateOnBoot', 'reconcileGuildOnCreate']);
+
+      const syncCommands = vi
+        .fn()
+        .mockResolvedValueOnce({ scope: 'global', count: 6 })
+        .mockRejectedValueOnce(new Error('Discord REST 503'));
+
+      await handleReadyEvent(fakeClient, {
+        timerManager: deps.timerManager,
+        vcTracker,
+        syncCommands,
+      });
+      await expect(
+        handleReadyEvent(fakeClient, {
+          timerManager: deps.timerManager,
+          vcTracker,
+          syncCommands,
+        }),
+      ).resolves.toBeUndefined();
+      expect(syncCommands).toHaveBeenCalledTimes(2);
     });
 
     it('maps VoiceStateUpdate and opens/closes VC sessions via VcTracker', async () => {
