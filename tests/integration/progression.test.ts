@@ -49,9 +49,9 @@ describe('Phase 2 progression integration', () => {
       );
       const fullSql = readFileSync(schemaPath, 'utf8');
       const phase1Sql = fullSql
-        .replace(/^\s*last_reminder_date\s+TEXT,\r?\n/m, '')
-        .replace(/^\s*idle_check_sent_at\s+TEXT,\r?\n/m, '')
-        .replace(/^\s*idle_confirmed_at\s+TEXT,\r?\n/m, '');
+        .replace(/^[ \t]*last_reminder_date\s+TEXT,\r?\n/m, '')
+        .replace(/^[ \t]*idle_check_sent_at\s+TEXT,\r?\n/m, '')
+        .replace(/^[ \t]*idle_confirmed_at\s+TEXT,\r?\n/m, '');
 
       await legacyClient.execute('PRAGMA foreign_keys = ON;');
       await legacyClient.executeMultiple(phase1Sql);

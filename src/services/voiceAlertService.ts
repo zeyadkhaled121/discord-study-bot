@@ -107,7 +107,7 @@ async function canJoinAndSpeakInVoiceChannel(
   const me =
     guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
   if (!me) {
-    logger?.debug(
+    logger?.warn(
       { guildId: guild.id, channelId },
       'Skipping voice alert: bot guild member unavailable',
     );
@@ -116,20 +116,27 @@ async function canJoinAndSpeakInVoiceChannel(
 
   const perms = channel.permissionsFor(me);
   if (!perms) {
-    logger?.debug(
+    logger?.warn(
       { guildId: guild.id, channelId },
       'Skipping voice alert: unable to resolve channel permissions',
     );
     return false;
   }
 
-  if (
-    !perms.has(PermissionFlagsBits.ViewChannel) ||
-    !perms.has(PermissionFlagsBits.Connect) ||
-    !perms.has(PermissionFlagsBits.Speak)
-  ) {
+  const missingPermissions: string[] = [];
+  if (!perms.has(PermissionFlagsBits.ViewChannel)) {
+    missingPermissions.push('ViewChannel');
+  }
+  if (!perms.has(PermissionFlagsBits.Connect)) {
+    missingPermissions.push('Connect');
+  }
+  if (!perms.has(PermissionFlagsBits.Speak)) {
+    missingPermissions.push('Speak');
+  }
+
+  if (missingPermissions.length > 0) {
     logger?.warn(
-      { guildId: guild.id, channelId },
+      { guildId: guild.id, channelId, missingPermissions },
       'Skipping voice alert: missing ViewChannel, Connect, or Speak permission',
     );
     return false;
@@ -148,7 +155,7 @@ async function canJoinAndSpeakInVoiceChannel(
         }
       }
       if (occupantCount >= channel.userLimit) {
-        logger?.debug(
+        logger?.warn(
           {
             guildId: guild.id,
             channelId,
@@ -198,6 +205,14 @@ export async function resolveTargetVoiceChannel(params: {
   }
 
   if (voteCounts.size === 0) {
+    logger?.info(
+      {
+        guildId: guild.id,
+        participantCount: targetUserIds.length,
+        cachedVoiceStates: guild.voiceStates.cache.size,
+      },
+      'Skipping voice alert: no eligible participant found in a standard voice channel',
+    );
     return null;
   }
 
@@ -286,15 +301,76 @@ export function createDiscordVoiceTransport(logger?: AppLogger): VoiceTransport 
 
       let settled = false;
       let settlePlayback: (() => void) | null = null;
-      const triggerSettle = () => {
+      let endReason = 'unknown';
+      const triggerSettle = (reason = 'unknown') => {
         if (settled) {
           return;
         }
         settled = true;
+        endReason = reason;
         settlePlayback?.();
       };
 
+      const waitForDaveSettle = async (
+        conn: VoiceConnection,
+        abortSignal: AbortSignal,
+      ): Promise<{
+        encryptionMode?: string;
+        daveProtocolVersion?: number;
+        daveReady?: boolean;
+      }> => {
+        const readNetInfo = () => {
+          const netState = (
+            conn.state as unknown as {
+              networking?: {
+                state?: {
+                  connectionData?: { encryptionMode?: string };
+                  dave?: {
+                    protocolVersion?: number;
+                    session?: { ready?: boolean };
+                  };
+                };
+              };
+            }
+          ).networking?.state;
+          return {
+            encryptionMode: netState?.connectionData?.encryptionMode,
+            daveProtocolVersion: netState?.dave?.protocolVersion,
+            daveReady: netState?.dave?.session?.ready,
+          };
+        };
+
+        const deadlineMs = Date.now() + 1_500;
+        let info = readNetInfo();
+        while (
+          !abortSignal.aborted &&
+          conn.state.status === VoiceConnectionStatus.Ready &&
+          (info.daveProtocolVersion ?? 0) > 0 &&
+          !info.daveReady &&
+          Date.now() < deadlineMs
+        ) {
+          await new Promise<void>((r) => {
+            const onCancel = () => {
+              clearTimeout(t);
+              r();
+            };
+            const t = setTimeout(() => {
+              abortSignal.removeEventListener('abort', onCancel);
+              r();
+            }, 50);
+            abortSignal.addEventListener('abort', onCancel, { once: true });
+          });
+          info = readNetInfo();
+        }
+        return info;
+      };
+
       try {
+        logger?.info(
+          { guildId: guild.id, channelId, durationMs },
+          'Joining voice channel for bell alert',
+        );
+
         connection = joinVoiceChannel({
           channelId,
           guildId: guild.id,
@@ -312,7 +388,7 @@ export function createDiscordVoiceTransport(logger?: AppLogger): VoiceTransport 
             },
             'Voice connection error during alert playback',
           );
-          triggerSettle();
+          triggerSettle('connection_error');
         };
         connection.on('error', onConnectionError);
 
@@ -320,6 +396,22 @@ export function createDiscordVoiceTransport(logger?: AppLogger): VoiceTransport 
           connection,
           VoiceConnectionStatus.Ready,
           AbortSignal.any([signal, AbortSignal.timeout(connectTimeoutMs)]),
+        );
+
+        if (signal.aborted || settled) {
+          return;
+        }
+
+        const netInfo = await waitForDaveSettle(connection, signal);
+        logger?.info(
+          {
+            guildId: guild.id,
+            channelId,
+            encryptionMode: netInfo.encryptionMode ?? 'unknown',
+            daveProtocolVersion: netInfo.daveProtocolVersion ?? 0,
+            daveReady: Boolean(netInfo.daveReady),
+          },
+          'Voice connection ready for bell alert',
         );
 
         if (signal.aborted || settled) {
@@ -341,7 +433,7 @@ export function createDiscordVoiceTransport(logger?: AppLogger): VoiceTransport 
             },
             'Audio player error during voice alert playback',
           );
-          triggerSettle();
+          triggerSettle('player_error');
         };
         player.on('error', onPlayerError);
 
@@ -357,7 +449,7 @@ export function createDiscordVoiceTransport(logger?: AppLogger): VoiceTransport 
             },
             'Audio stream error during voice alert playback',
           );
-          triggerSettle();
+          triggerSettle('stream_error');
         };
         stream.on('error', onStreamError);
 
@@ -376,7 +468,7 @@ export function createDiscordVoiceTransport(logger?: AppLogger): VoiceTransport 
           }
 
           onAbort = () => {
-            triggerSettle();
+            triggerSettle('aborted');
           };
           signal.addEventListener('abort', onAbort, { once: true });
 
@@ -385,7 +477,7 @@ export function createDiscordVoiceTransport(logger?: AppLogger): VoiceTransport 
               newState.status === VoiceConnectionStatus.Disconnected ||
               newState.status === VoiceConnectionStatus.Destroyed
             ) {
-              triggerSettle();
+              triggerSettle(`connection_${newState.status}`);
             }
           };
           connection!.on('stateChange', onConnectionStateChange);
@@ -394,19 +486,23 @@ export function createDiscordVoiceTransport(logger?: AppLogger): VoiceTransport 
             connection!.state.status === VoiceConnectionStatus.Disconnected ||
             connection!.state.status === VoiceConnectionStatus.Destroyed
           ) {
-            triggerSettle();
+            triggerSettle(`connection_${connection!.state.status}`);
             return;
           }
 
           onPlayerStateChange = (_oldState, newState) => {
             if (newState.status === AudioPlayerStatus.Playing) {
+              logger?.info(
+                { guildId: guild.id, channelId, durationMs },
+                'Voice bell alert playback started',
+              );
               if (playbackTimer === null) {
                 playbackTimer = setTimeout(() => {
-                  triggerSettle();
+                  triggerSettle('duration_complete');
                 }, durationMs);
               }
             } else if (newState.status === AudioPlayerStatus.Idle) {
-              triggerSettle();
+              triggerSettle('audio_idle');
             }
           };
           player!.on('stateChange', onPlayerStateChange);
@@ -420,18 +516,24 @@ export function createDiscordVoiceTransport(logger?: AppLogger): VoiceTransport 
               },
               'Voice alert playback failsafe timer triggered',
             );
-            triggerSettle();
+            triggerSettle('failsafe_timeout');
           }, durationMs + VOICE_ALERT_CONSTANTS.PLAYBACK_FAILSAFE_BUFFER_MS);
 
           subscription = connection!.subscribe(player!);
           player!.play(resource);
         });
+
+        logger?.info(
+          { guildId: guild.id, channelId, endReason },
+          'Voice bell alert finished; disconnecting',
+        );
       } catch (err) {
         if (!signal.aborted) {
           logger?.warn(
             {
               guildId: guild.id,
               channelId,
+              connectionStatus: connection?.state.status ?? 'none',
               err: err instanceof Error ? err.message : String(err),
             },
             'Voice alert playback failed',
