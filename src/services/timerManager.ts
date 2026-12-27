@@ -9,10 +9,12 @@ import { getGuildSettings } from '../db/repositories/guildRepo.js';
 import {
   advancePhaseAtomic,
   cancelPomodoroAtomic,
+  eliminateCancelledPomodoro,
   getPomodoroById,
   listRunningPomodoros,
   restoreCancelledPomodoro,
   transitionStatusAtomic,
+  type EliminatePomodoroReason,
   type RestorePomodoroReason,
 } from '../db/repositories/pomodoroRepo.js';
 import { recordCompletedSessionIdempotent } from '../db/repositories/sessionRepo.js';
@@ -67,6 +69,12 @@ export interface RestorePomodoroResult {
   restored: boolean;
   pomodoro?: ActivePomodoroRow;
   reason?: RestorePomodoroReason;
+}
+
+export interface EliminatePomodoroResult {
+  eliminated: boolean;
+  pomodoro?: ActivePomodoroRow;
+  reason?: EliminatePomodoroReason;
 }
 
 export interface TimerManagerDeps {
@@ -1039,6 +1047,19 @@ export class TimerManager {
 
     this.registerTimer(outcome.pomodoro);
     return { restored: true, pomodoro: outcome.pomodoro };
+  }
+
+  async eliminatePomodoro(
+    pomodoroId: number,
+  ): Promise<EliminatePomodoroResult> {
+    const outcome = await eliminateCancelledPomodoro(this.client, pomodoroId);
+    if (!outcome.ok) {
+      return { eliminated: false, reason: outcome.reason };
+    }
+
+    this.unregisterTimer(pomodoroId);
+    this.notifications.cancel(pomodoroId);
+    return { eliminated: true, pomodoro: outcome.pomodoro };
   }
 }
 

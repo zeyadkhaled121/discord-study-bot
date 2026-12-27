@@ -561,6 +561,59 @@ describe('TimerManager integration', () => {
     tm.stop();
   });
 
+  it('eliminates a cancelled Pomodoro forever and blocks active or missing rows', async () => {
+    const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    const fake = createFakeClock(startMs);
+    const { notifications } = createMockNotifications();
+    const tm = createTimerManager({
+      client,
+      notifications,
+      clock: fake.clock,
+    });
+
+    const created = await createPomodoro(client, {
+      guildId: 'g1',
+      channelId: 'c1',
+      hostUserId: 'u-elim',
+      mode: 'solo',
+      workMinutes: 25,
+      shortBreakMinutes: 5,
+      longBreakMinutes: 15,
+      totalCycles: 2,
+      nowMs: startMs,
+    });
+    if (!created.ok) throw new Error('failed create');
+    const id = created.pomodoro.pomodoro_id;
+    tm.registerTimer(created.pomodoro);
+
+    expect(await tm.eliminatePomodoro(id)).toEqual({
+      eliminated: false,
+      reason: 'not_cancelled',
+    });
+    expect((await getPomodoroById(client, id))?.status).toBe('running');
+
+    fake.advanceBy(10 * 60_000);
+    const stopped = await tm.stopPomodoro(id, fake.getNow());
+    expect(stopped.stopped).toBe(true);
+    expect(stopped.pomodoro?.status).toBe('cancelled');
+
+    const eliminated = await tm.eliminatePomodoro(id);
+    expect(eliminated.eliminated).toBe(true);
+    expect(eliminated.pomodoro?.pomodoro_id).toBe(id);
+    expect(await getPomodoroById(client, id)).toBeNull();
+
+    expect(await tm.restorePomodoro(id, fake.getNow())).toEqual({
+      restored: false,
+      reason: 'not_found',
+    });
+    expect(await tm.eliminatePomodoro(id)).toEqual({
+      eliminated: false,
+      reason: 'not_found',
+    });
+
+    tm.stop();
+  });
+
   it('progresses full multi-cycle group state machine (work -> short_break -> work -> long_break -> completed)', async () => {
     const startMs = Date.UTC(2026, 2, 15, 10, 0, 0);
     const fake = createFakeClock(startMs);

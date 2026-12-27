@@ -822,6 +822,39 @@ export async function restoreCancelledPomodoro(
   }
 }
 
+export type EliminatePomodoroReason = 'not_found' | 'not_cancelled';
+
+export type EliminatePomodoroOutcome =
+  | { ok: true; pomodoro: ActivePomodoroRow }
+  | { ok: false; reason: EliminatePomodoroReason };
+
+export async function eliminateCancelledPomodoro(
+  client: Client,
+  pomodoroId: number,
+): Promise<EliminatePomodoroOutcome> {
+  return withDbRetry(async () => {
+    const res = await client.execute({
+      sql: `DELETE FROM active_pomodoros
+            WHERE pomodoro_id = ?
+              AND status = 'cancelled'
+            RETURNING *`,
+      args: [pomodoroId],
+    });
+    if (res.rows.length > 0) {
+      return {
+        ok: true as const,
+        pomodoro: mapPomodoroRow(res.rows[0] as Record<string, unknown>),
+      };
+    }
+
+    const existing = await getPomodoroById(client, pomodoroId);
+    if (!existing) {
+      return { ok: false as const, reason: 'not_found' as const };
+    }
+    return { ok: false as const, reason: 'not_cancelled' as const };
+  });
+}
+
 export async function advancePhaseAtomic(
   exec: SqlExecutor,
   pomodoroId: number,

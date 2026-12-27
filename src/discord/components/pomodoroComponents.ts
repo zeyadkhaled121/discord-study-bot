@@ -59,10 +59,11 @@ export async function handlePomodoroButton(
 
   const actor = extractActorNames(interaction);
   const nowMs = deps.now ? deps.now() : Date.now();
-  const isRestoreAction = action === 'restore' || action === 'resume';
+  const isCancelledSessionAction =
+    action === 'restore' || action === 'resume' || action === 'eliminate';
 
   const rl = deps.rateLimiter.consume(
-    isRestoreAction ? 'pomo_restore' : 'pomo_button',
+    isCancelledSessionAction ? 'pomo_restore' : 'pomo_button',
     actor.userId,
     RATE_LIMITS.POMO_BUTTON,
   );
@@ -252,7 +253,74 @@ export async function handlePomodoroButton(
     return;
   }
 
-  if (isRestoreAction) {
+  if (action === 'eliminate') {
+    if (current.host_user_id !== actor.userId && !isGuildAdmin(interaction)) {
+      await interaction.reply({
+        content:
+          'Only the session host or a server administrator can eliminate this Pomodoro.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (current.status !== 'cancelled') {
+      await interaction.reply({
+        content:
+          current.status === 'completed' || current.status === 'expired_stale'
+            ? 'This Pomodoro session has already ended.'
+            : 'This Pomodoro session is still active; stop it before eliminating it.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const result = await deps.timerManager.eliminatePomodoro(pomodoroId);
+    if (!result.eliminated || !result.pomodoro) {
+      const messages: Record<
+        NonNullable<typeof result.reason>,
+        string
+      > = {
+        not_found: 'This Pomodoro session no longer exists.',
+        not_cancelled:
+          'This Pomodoro session could not be eliminated because it is no longer cancelled.',
+      };
+      await interaction.reply({
+        content: result.reason
+          ? messages[result.reason]
+          : 'Could not eliminate this Pomodoro session.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const eliminated = result.pomodoro;
+    const content = `🗑️ Pomodoro #${eliminated.pomodoro_id} eliminated forever — this session can no longer be restored.`;
+
+    await interaction.update({
+      content,
+      embeds: [],
+      components: [],
+    });
+
+    if (
+      eliminated.mode === 'group' &&
+      eliminated.message_id &&
+      eliminated.message_id !== interaction.message?.id
+    ) {
+      await deps.notifications.editChannelMessage(
+        eliminated.channel_id,
+        eliminated.message_id,
+        {
+          content,
+          embeds: [],
+          components: [],
+        },
+      );
+    }
+    return;
+  }
+
+  if (isCancelledSessionAction) {
     if (current.host_user_id !== actor.userId && !isGuildAdmin(interaction)) {
       await interaction.reply({
         content:

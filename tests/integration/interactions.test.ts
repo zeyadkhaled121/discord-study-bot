@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Client as DbClient } from '@libsql/client';
 import {
+  ButtonStyle,
   ChannelType,
   MessageFlags,
   PermissionFlagsBits,
@@ -325,7 +326,7 @@ describe('Discord Component & Event Interactions Integration', () => {
       );
       expect(deps.timerManager.getActiveCount()).toBe(1);
 
-      // Stop under 10m -> 0m credited, cancelled embed offers Resume Cycle
+      // Stop under 10m -> 0m credited, cancelled embed offers Resume Cycle + Eliminate Forever
       nowMs += 5 * 60_000;
       const stopBtn = createMockButton({
         customId: `pomo:stop:${created.pomodoro.pomodoro_id}`,
@@ -335,17 +336,189 @@ describe('Discord Component & Event Interactions Integration', () => {
       const stopPayload = stopBtn.updates[0] as {
         components: Array<{
           toJSON: () => {
-            components: Array<{ custom_id: string; label: string }>;
+            components: Array<{
+              custom_id: string;
+              label: string;
+              style: number;
+            }>;
           };
         }>;
       };
-      expect(
-        stopPayload.components[0].toJSON().components[0].custom_id,
-      ).toBe(`pomo:restore:${created.pomodoro.pomodoro_id}`);
-      expect(stopPayload.components[0].toJSON().components[0].label).toBe(
-        'Resume Cycle',
+      const stopButtons = stopPayload.components[0].toJSON().components;
+      expect(stopButtons[0].custom_id).toBe(
+        `pomo:restore:${created.pomodoro.pomodoro_id}`,
       );
+      expect(stopButtons[0].label).toBe('Resume Cycle');
+      expect(stopButtons[1].custom_id).toBe(
+        `pomo:eliminate:${created.pomodoro.pomodoro_id}`,
+      );
+      expect(stopButtons[1].label).toBe('Eliminate Forever');
+      expect(stopButtons[1].style).toBe(ButtonStyle.Danger);
       expect(editChannelMessage).not.toHaveBeenCalled();
+    });
+
+    it('eliminates a cancelled Pomodoro forever, removes buttons, and blocks future restores', async () => {
+      const created = await createPomodoro(db, {
+        guildId: 'guild-1',
+        channelId: 'ch-1',
+        hostUserId: 'host-1',
+        mode: 'solo',
+        workMinutes: 25,
+        shortBreakMinutes: 5,
+        longBreakMinutes: 15,
+        totalCycles: 2,
+        nowMs,
+      });
+      if (!created.ok) throw new Error('expected created');
+      deps.timerManager.registerTimer(created.pomodoro);
+
+      // Work 10m then stop -> cancelled session with 10m credited
+      nowMs += 10 * 60_000;
+      const stopBtn = createMockButton({
+        customId: `pomo:stop:${created.pomodoro.pomodoro_id}`,
+        userId: 'host-1',
+      });
+      await handleInteractionCreate(stopBtn.interaction, deps);
+      expect(
+        (await getPomodoroById(db, created.pomodoro.pomodoro_id))?.status,
+      ).toBe('cancelled');
+
+      const eliminateBtn = createMockButton({
+        customId: `pomo:eliminate:${created.pomodoro.pomodoro_id}`,
+        userId: 'host-1',
+      });
+      await handleInteractionCreate(eliminateBtn.interaction, deps);
+
+      expect(eliminateBtn.updateMock).toHaveBeenCalledTimes(1);
+      expect(eliminateBtn.updates[0]).toEqual(
+        expect.objectContaining({
+          content: expect.stringContaining(
+            `Pomodoro #${created.pomodoro.pomodoro_id} eliminated forever`,
+          ),
+          embeds: [],
+          components: [],
+        }),
+      );
+      expect(
+        await getPomodoroById(db, created.pomodoro.pomodoro_id),
+      ).toBeNull();
+
+      // Earned study history is kept, but the reference to the eliminated session is cleared
+      const sessions = await db.execute(
+        'SELECT pomodoro_id, duration_minutes FROM study_sessions',
+      );
+      expect(sessions.rows).toHaveLength(1);
+      expect(sessions.rows[0].pomodoro_id).toBeNull();
+      expect(Number(sessions.rows[0].duration_minutes)).toBe(10);
+
+      // Restore after elimination fails because the row is gone forever
+      nowMs += 3_000;
+      const restoreBtn = createMockButton({
+        customId: `pomo:restore:${created.pomodoro.pomodoro_id}`,
+        userId: 'host-1',
+      });
+      await handleInteractionCreate(restoreBtn.interaction, deps);
+      expect(restoreBtn.replyMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          content: 'This Pomodoro session no longer exists.',
+        }),
+      );
+      expect(
+        await getPomodoroById(db, created.pomodoro.pomodoro_id),
+      ).toBeNull();
+    });
+
+    it('requires host/admin to eliminate, rejects active sessions, and clears the group lobby message', async () => {
+      const created = await createPomodoro(db, {
+        guildId: 'guild-1',
+        channelId: 'ch-1',
+        hostUserId: 'host-1',
+        mode: 'group',
+        workMinutes: 25,
+        shortBreakMinutes: 5,
+        longBreakMinutes: 15,
+        totalCycles: 4,
+        nowMs,
+      });
+      if (!created.ok) throw new Error('expected created');
+      await setPomodoroMessageId(
+        db,
+        created.pomodoro.pomodoro_id,
+        'msg-grp-elim',
+      );
+      deps.timerManager.registerTimer(created.pomodoro);
+
+      // Active sessions cannot be eliminated
+      const activeElim = createMockButton({
+        customId: `pomo:eliminate:${created.pomodoro.pomodoro_id}`,
+        userId: 'host-1',
+      });
+      await handleInteractionCreate(activeElim.interaction, deps);
+      expect(activeElim.replyMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          content: expect.stringContaining('still active'),
+          flags: MessageFlags.Ephemeral,
+        }),
+      );
+      expect(
+        (await getPomodoroById(db, created.pomodoro.pomodoro_id))?.status,
+      ).toBe('running');
+
+      // Stop after 10m -> cancelled
+      nowMs += 10 * 60_000;
+      const stopBtn = createMockButton({
+        customId: `pomo:stop:${created.pomodoro.pomodoro_id}`,
+        userId: 'host-1',
+      });
+      await handleInteractionCreate(stopBtn.interaction, deps);
+      expect(
+        (await getPomodoroById(db, created.pomodoro.pomodoro_id))?.status,
+      ).toBe('cancelled');
+      editChannelMessage.mockClear();
+
+      // Non-host non-admin cannot eliminate
+      nowMs += 3_000;
+      const unauthElim = createMockButton({
+        customId: `pomo:eliminate:${created.pomodoro.pomodoro_id}`,
+        userId: 'peer-1',
+      });
+      await handleInteractionCreate(unauthElim.interaction, deps);
+      expect(unauthElim.replyMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          content: expect.stringContaining('host or a server administrator'),
+        }),
+      );
+      expect(
+        (await getPomodoroById(db, created.pomodoro.pomodoro_id))?.status,
+      ).toBe('cancelled');
+
+      // Admin eliminates from an ephemeral reply: reply updated and lobby message cleared
+      const adminElim = createMockButton({
+        customId: `pomo:eliminate:${created.pomodoro.pomodoro_id}`,
+        userId: 'admin-1',
+        admin: true,
+        messageId: 'msg-stop-reply',
+      });
+      await handleInteractionCreate(adminElim.interaction, deps);
+      expect(adminElim.updates[0]).toEqual(
+        expect.objectContaining({
+          content: expect.stringContaining('eliminated forever'),
+          embeds: [],
+          components: [],
+        }),
+      );
+      expect(editChannelMessage).toHaveBeenCalledWith(
+        'ch-1',
+        'msg-grp-elim',
+        expect.objectContaining({
+          content: expect.stringContaining('eliminated forever'),
+          embeds: [],
+          components: [],
+        }),
+      );
+      expect(
+        await getPomodoroById(db, created.pomodoro.pomodoro_id),
+      ).toBeNull();
     });
 
     it('cancels from where it stopped and restores the exact cycle, phase, remaining time, and credit', async () => {

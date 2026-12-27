@@ -171,7 +171,16 @@ export function buildPomodoroActionRows(
       .setCustomId(`pomo:restore:${pomodoro.pomodoro_id}`)
       .setLabel('Resume Cycle')
       .setStyle(ButtonStyle.Success);
-    return [new ActionRowBuilder<ButtonBuilder>().addComponents(restoreBtn)];
+    const eliminateBtn = new ButtonBuilder()
+      .setCustomId(`pomo:eliminate:${pomodoro.pomodoro_id}`)
+      .setLabel('Eliminate Forever')
+      .setStyle(ButtonStyle.Danger);
+    return [
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        restoreBtn,
+        eliminateBtn,
+      ),
+    ];
   }
 
   if (isTerminalStatus(pomodoro.status)) {
